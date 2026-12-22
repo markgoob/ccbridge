@@ -1,0 +1,18 @@
+CCBRIDGE-STATE/1
+bridge: 2
+session: 1789755321
+reason: done
+time: Sep 19 02:15:21 2026
+armed: no
+tick: 0
+busy: yes
+busy_ticks: 0
+busy_since: 0
+posted_ticks: 0
+claim_fails: 0
+graves: 0
+stale_pending: no
+last_claim: 1789755321-6
+last_seq: invalid
+last_error: ("deleteFile" 1 t nil ("*Error* deleteFile: permission denied" "<TEMP>/bridge/p1/io/run-1789755321-3.il"))
+end: ok

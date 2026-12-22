@@ -1,0 +1,39 @@
+ccbridge
+Copyright 2026 markgoob
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project is not affiliated with, sponsored by, or endorsed by Cadence
+Design Systems, Inc. or Anthropic, PBC. Cadence manuals and help files are not
+distributed with it.
+
+The images listed below show Cadence software or design data read through it,
+or were made from output of Cadence software (Allegro artwork, Constraint
+Manager, Sigrity and PowerDC results). Any Cadence-owned material in them is
+included for illustration only and is not licensed under the Apache License:
+  docs/img/qt-net-browser.png
+  docs/img/examples/dfm-check.png
+  docs/img/examples/qfn64-footprint.png
+  docs/img/esp32/board.png
+  docs/img/esp32/route-cleanup.png
+  docs/img/esp32/silk-before-after.png
+  docs/img/esp32/si-rf-impedance.png
+  docs/img/esp32/si-usb-diff.png
+  docs/img/esp32/ir-vdd33a.png
+  docs/img/esp32/ir-gnd-return.png
+
+Short Cadence message texts quoted in tests and documentation (for example the
+SPMHDB-212 notice in tools/test_allegro_dialog_watch.ps1) are reproduced only
+to test and document interoperability. They remain the property of Cadence
+Design Systems, Inc. and are not licensed under the Apache License.
+
+Cadence, Allegro, OrCAD, Sigrity, PowerDC and SPEED2000 are trademarks or
+registered trademarks of Cadence Design Systems, Inc.
+Claude and Claude Code are trademarks of Anthropic, PBC.
+Qt is a registered trademark of The Qt Company Ltd. and its subsidiaries.
+Espressif and ESP32 are trademarks or registered trademarks of Espressif
+Systems.
+Silicon Labs and EFM32 are trademarks or registered trademarks of Silicon
+Laboratories Inc.
+JLCPCB is a trademark of its respective owner.
+All other trademarks are the property of their respective owners.

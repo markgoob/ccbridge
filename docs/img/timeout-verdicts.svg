@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 484" width="960" height="484" role="img" aria-labelledby="t d">
+  <title id="t">逾時判定流程</title>
+  <desc id="d">請求逾時後的判定流程。請求沒有放出去（鎖拿不到、殘留的 req.il 清不掉，或新的 req.il 換不上去）判 NOT SENT。放出去了就比對 req.il 整個檔案的 SHA-256，還是自己的就撤回（刪除），刪除成功判 NOT RUN，刪不掉判 UNKNOWN。刪除時檔案已經不見，或 req.il 已經不在、換成別的請求，都改找 Allegro 的取得紀錄，也就是 run-*.il 第 1 行或 poller.state 的 last_seq 是自己的 seq，找得到判 CLAIMED, NO REPLY，找不到判 UNKNOWN。圖下方另外說明 req.il 讀不到時判 UNKNOWN、Allegro 端還是 v1 而 out.tmp 比請求新時不判 NOT RUN，以及撤回後 2 秒內收到自己 seq 的回應時以回應為準。</desc>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, "Segoe UI", "Noto Sans TC", "Microsoft JhengHei", sans-serif; fill: #1f2328; }
+      .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace; }
+      .q { font-size: 14px; font-weight: 700; }
+      .s { font-size: 12px; fill: #59636e; }
+      .lab { font-size: 12.5px; font-weight: 700; fill: #0969da; }
+      .tt { font-size: 15px; font-weight: 700; }
+      .tm { font-size: 13px; }
+      .ta { font-size: 13px; font-weight: 700; }
+      .edge { stroke: #57606a; stroke-width: 2; fill: none; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="483" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+
+  <!-- start -->
+  <rect x="20" y="180" width="84" height="40" rx="20" fill="#eaeef2" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="62" y="205" text-anchor="middle" class="q">逾時</text>
+
+  <!-- edges (drawn first so boxes sit on top) -->
+  <line x1="104" y1="200" x2="128" y2="200" class="edge" marker-end="url(#ah)"/>
+  <line x1="290" y1="200" x2="328" y2="200" class="edge" marker-end="url(#ah)"/>
+  <line x1="210" y1="242" x2="210" y2="286" class="edge" marker-end="url(#ah)"/>
+  <path d="M410 158 V90 H523" class="edge" marker-end="url(#ah)"/>
+  <path d="M410 242 V310 H523" class="edge" marker-end="url(#ah)"/>
+  <line x1="685" y1="90" x2="738" y2="90" class="edge" marker-end="url(#ah)"/>
+  <line x1="685" y1="310" x2="738" y2="310" class="edge" marker-end="url(#ah)"/>
+  <path d="M645 132 V200 H738" class="edge" marker-end="url(#ah)"/>
+  <path d="M645 268 V200" class="edge"/>
+  <line x1="565" y1="132" x2="565" y2="260" class="edge" marker-end="url(#ah)"/>
+
+  <!-- questions -->
+  <rect x="130" y="158" width="160" height="84" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="210" y="188" text-anchor="middle" class="q">請求有放出去嗎？</text>
+  <text x="210" y="208" text-anchor="middle" class="s">鎖拿得到、殘留的</text>
+  <text x="210" y="224" text-anchor="middle" class="s"><tspan class="mono">req.il</tspan> 清得掉、換得上去</text>
+
+  <rect x="330" y="158" width="160" height="84" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="410" y="188" text-anchor="middle" class="q"><tspan class="mono">req.il</tspan> 還在，</text>
+  <text x="410" y="207" text-anchor="middle" class="q">而且是自己的嗎？</text>
+  <text x="410" y="228" text-anchor="middle" class="s">比對整個檔案的 SHA-256</text>
+
+  <rect x="525" y="48" width="160" height="84" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="605" y="80" text-anchor="middle" class="q">撤回（刪除）成功嗎？</text>
+  <text x="605" y="102" text-anchor="middle" class="s">被別的行程握著就刪不掉</text>
+
+  <rect x="525" y="262" width="160" height="96" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="605" y="290" text-anchor="middle" class="q">找得到取得紀錄嗎？</text>
+  <text x="605" y="311" text-anchor="middle" class="s"><tspan class="mono">run-*.il</tspan> 第 1 行，或</text>
+  <text x="605" y="327" text-anchor="middle" class="s"><tspan class="mono">poller.state</tspan> 的</text>
+  <text x="605" y="343" text-anchor="middle" class="s"><tspan class="mono">last_seq</tspan> 是自己的 seq</text>
+
+  <!-- edge labels -->
+  <text x="309" y="190" text-anchor="middle" class="lab">有</text>
+  <text x="222" y="270" class="lab">沒有</text>
+  <text x="470" y="82" text-anchor="middle" class="lab">是</text>
+  <text x="466" y="284" text-anchor="middle" class="lab">已經不在／</text>
+  <text x="466" y="301" text-anchor="middle" class="lab">換成別的請求</text>
+  <text x="712" y="82" text-anchor="middle" class="lab">成功</text>
+  <text x="712" y="302" text-anchor="middle" class="lab">找得到</text>
+  <text x="653" y="172" class="lab">刪不掉</text>
+  <text x="653" y="246" class="lab">找不到</text>
+  <text x="557" y="191" text-anchor="end" class="lab">刪除時</text>
+  <text x="557" y="208" text-anchor="end" class="lab">已經不見</text>
+
+  <!-- verdicts -->
+  <rect x="740" y="48" width="200" height="84" rx="10" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+  <text x="840" y="74" text-anchor="middle" class="tt mono">NOT RUN</text>
+  <text x="840" y="94" text-anchor="middle" class="tm">已撤回，不會執行</text>
+  <text x="840" y="115" text-anchor="middle" class="ta" style="fill:#116329">可以直接重送</text>
+
+  <rect x="740" y="158" width="200" height="84" rx="10" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5"/>
+  <text x="840" y="184" text-anchor="middle" class="tt mono">UNKNOWN</text>
+  <text x="840" y="204" text-anchor="middle" class="tm">證據不足，無法判斷</text>
+  <text x="840" y="225" text-anchor="middle" class="ta" style="fill:#a40e26">先看 allegro_status</text>
+
+  <rect x="740" y="268" width="200" height="84" rx="10" fill="#fff8c5" stroke="#9a6700" stroke-width="1.5"/>
+  <text x="840" y="294" text-anchor="middle" class="tt mono">CLAIMED, NO REPLY</text>
+  <text x="840" y="314" text-anchor="middle" class="tm">Allegro 已取得，可能還在跑</text>
+  <text x="840" y="335" text-anchor="middle" class="ta" style="fill:#7d4e00">寫入類請求先別重送</text>
+
+  <rect x="130" y="290" width="160" height="84" rx="10" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+  <text x="210" y="316" text-anchor="middle" class="tt mono">NOT SENT</text>
+  <text x="210" y="336" text-anchor="middle" class="tm">請求沒有放出去</text>
+  <text x="210" y="357" text-anchor="middle" class="ta" style="fill:#116329">排除原因後重送</text>
+
+  <text x="24" y="410" class="s"><tspan class="mono">req.il</tspan> 讀不到時，同樣判 <tspan class="mono">UNKNOWN</tspan>。比對的是整個檔案的 SHA-256，所以另一個 client 的請求不會被誤撤回。</text>
+  <text x="24" y="428" class="s">Allegro 端若還是 v1，而且它的 <tspan class="mono">out.tmp</tspan> 比請求新（v1 可能已經開始執行）：<tspan class="mono">req.il</tspan> 還在就判 <tspan class="mono">CLAIMED, NO REPLY</tspan>，</text>
+  <text x="24" y="446" class="s">刪除成功也只判 <tspan class="mono">UNKNOWN</tspan>，兩種情況都不判 <tspan class="mono">NOT RUN</tspan>。撤回後的 2 秒內若收到自己 seq 的回應，以回應為準。</text>
+  <text x="24" y="464" class="s">每個判定後面都接著只根據磁碟與 <tspan class="mono">poller.state</tspan> 事實寫成的診斷，判定的完整條件見 docs/bridge-v2.md。</text>
+</svg>

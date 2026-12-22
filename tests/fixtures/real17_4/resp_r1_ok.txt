@@ -1,0 +1,11 @@
+CCBRIDGE/1
+seq: 1-aaaaaaaa
+status: ok
+bridge: 2
+claim: 1789755321-1
+capture: yes
+---OUTPUT---
+
+---RESULT---
+("pong" 1 2)
+---END---

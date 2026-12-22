@@ -1,0 +1,4 @@
+# Never rewrite line endings on SKILL sources loaded by Allegro.
+*.il -text
+# Real 17.4 SKILL output, CR LF on purpose: the tests parse these bytes as-is.
+tests/fixtures/real17_4/* -text

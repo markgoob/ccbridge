@@ -1,0 +1,17 @@
+# Local indexes built by indexer.py on your own machine; not tracked.
+#   python indexer.py --stats       -> usage_index.json (your SKILL libraries)
+#   python indexer.py --api-index   -> api_index.json (axl* names of the running Allegro)
+usage_index.json
+api_index.json
+
+# Manuals you supply for allegro_guide (CCBRIDGE_GUIDE_DIR default), including
+# the batch-program reference batchdoc.py writes there; not tracked.
+docs/local/
+
+__pycache__/
+*.pyc
+_*.txt
+_*.jsonl
+
+# Logs you may write while testing (qtform --log, headless runs); not tracked.
+*.log

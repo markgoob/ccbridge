@@ -1,0 +1,11 @@
+CCBRIDGE/1
+seq: invalid
+status: ok
+bridge: 2
+claim: 1789755321-6
+capture: yes
+---OUTPUT---
+
+---RESULT---
+("x")
+---END---

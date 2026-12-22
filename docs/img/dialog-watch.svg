@@ -1,0 +1,235 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1460" width="960" height="1460" role="img" aria-labelledby="t d">
+  <title id="t">dialog-watch 對話框處理流程</title>
+  <desc id="d">allegro_dialog_watch.ps1 啟動時先檢查有沒有給 -AllegroPid，沒給就印 BAD ARGUMENTS、exit 5；再找 Windows OCR 辨識器，先試 en-US，再試使用者語言，都沒有就印 NO OCR ENGINE、exit 4。之後每一輪重複下列步驟，直到 -TimeoutSec 用完。Allegro 行程不在了就印 EXITED pid=&lt;pid&gt;、exit 1。列出這個行程可見的頂層視窗，面積最大的是主視窗，已經不在的視窗清掉按鍵次數與 STUCK 記號，一個視窗都沒有就等下一輪。主視窗標題有板名（-DesignName 逐字、不分大小寫比對；省略時看標題有沒有「: 」），而且沒有其他可見視窗時，印 READY '&lt;標題&gt;'、exit 0。否則其餘視窗逐一處理：class 是 #32770 的用 WM_GETTEXT 讀可見控制項，控制項裡沒有文字也沒有 Button 時改用 OCR 讀。讀控制項的只有在對到 SPMHDB-212 規則、可見的 Button 剛好一個、是啟用中的 push button、按鈕文字是 OK 或「確定」、其他控制項只有 Static 與唯讀 Edit 時才按，鎖檔與舊版升級規則在 #32770 不套用。用 OCR 讀的視窗用 PrintWindow 擷取、反色、放大 2 倍後交給 Windows.Media.Ocr 辨識，再看對到哪一條規則：用 OCR 讀的 #32770 一律算沒對到；對到 design lock 時還要鎖檔判定是 OVERRIDE（鎖檔的 HOST 是本機，而且 PID＋PROGRAM 對應的行程不在）；對到 release update 或 product tier notice（SPMHDB-212）時不看鎖檔，SPMHDB-212 還要字裡只有一個 OK、沒有其他按鈕字。接著在 OCR 字裡找按鈕字，鎖檔與舊版升級找 Yes，SPMHDB-212 找 OK，找到才按。要按的對話框如果同一個視窗、同一條規則已經按過 3 次（次數只看視窗與規則，不看文字），就印一次 STUCK，之後不再按這個對話框；否則次數加 1 並按下：讀控制項的 #32770 把 WM_COMMAND（BN_CLICKED）PostMessage 給按鈕的父視窗，用 OCR 讀的在按鈕字的位置 PostMessage WM_MOUSEMOVE、WM_LBUTTONDOWN／UP。按下後印 HANDLED &lt;規則&gt; -&gt; &lt;按鈕&gt;，第 2、3 次加上 [press n/3]，按完等 1.5 秒。其他情況只回報、不按，對話框保持原狀，印一行 DIALOG：讀控制項的 #32770 寫成 DIALOG '&lt;標題&gt;' #32770: &lt;文字&gt;，用 OCR 讀的 #32770 寫成 DIALOG '&lt;標題&gt;' #32770 (OCR): &lt;OCR 文字&gt;，鎖檔判定不是 OVERRIDE 時寫成 DIALOG '&lt;標題&gt;' [REPORT:…]: &lt;OCR 文字&gt;，其他用 OCR 讀的視窗寫成 DIALOG '&lt;標題&gt;': &lt;OCR 文字&gt;。同一個視窗的文字變了才再印，讀控制項的整段比對，用 OCR 讀的只比英數字。讀取時丟出例外就印 READ ERROR '&lt;標題&gt;': &lt;訊息&gt;，同一個視窗只印一次，接著處理下一個視窗。每一輪的視窗都處理過就等 1 秒，再從頭開始。逾時（-TimeoutSec 預設 240 秒）時再列一次視窗：有印過 DIALOG、之後沒被腳本按掉的對話框（視窗關掉了也算），或按過的視窗還開著（不論有沒有印成 STUCK），就印 TIMEOUT with unhandled dialog(s)、exit 3；只印過 READ ERROR 的視窗不算；否則印 TIMEOUT、exit 2。</desc>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, "Segoe UI", "Noto Sans TC", "Microsoft JhengHei", sans-serif; fill: #1f2328; }
+      .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace; }
+      .h { font-size: 15px; font-weight: 700; }
+      .q { font-size: 13.5px; font-weight: 700; }
+      .b { font-size: 13px; }
+      .s { font-size: 12px; fill: #59636e; }
+      .ev { font-size: 12px; fill: #1f2328; }
+      .lab { font-size: 12px; font-weight: 700; fill: #0969da; }
+      .tt { font-size: 13px; font-weight: 700; }
+      .edge { stroke: #57606a; stroke-width: 2; fill: none; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="1459" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+
+  <!-- ===== startup ===== -->
+  <rect x="40" y="22" width="96" height="36" rx="18" fill="#eaeef2" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="88" y="45" text-anchor="middle" class="q">開始</text>
+
+  <line x1="136" y1="40" x2="332" y2="40" class="edge" marker-end="url(#ah)"/>
+  <line x1="594" y1="40" x2="738" y2="40" class="edge" marker-end="url(#ah)"/>
+  <line x1="464" y1="62" x2="464" y2="82" class="edge" marker-end="url(#ah)"/>
+  <line x1="614" y1="112" x2="738" y2="112" class="edge" marker-end="url(#ah)"/>
+
+  <rect x="334" y="18" width="260" height="44" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="464" y="45" text-anchor="middle" class="q">有給 <tspan class="mono">-AllegroPid</tspan> 嗎？</text>
+
+  <rect x="314" y="84" width="300" height="56" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="464" y="106" text-anchor="middle" class="q">找得到 Windows OCR 辨識器嗎？</text>
+  <text x="464" y="127" text-anchor="middle" class="s">先試 en-US，再試使用者語言的辨識器</text>
+
+  <text x="666" y="33" text-anchor="middle" class="lab">沒給</text>
+  <text x="478" y="77" class="lab">有</text>
+  <text x="676" y="105" text-anchor="middle" class="lab">沒有</text>
+  <text x="478" y="154" class="lab">有</text>
+
+  <rect x="740" y="18" width="196" height="44" rx="10" fill="#eaeef2" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="838" y="36" text-anchor="middle" class="tt mono">exit 5</text>
+  <text x="838" y="54" text-anchor="middle" class="ev mono">BAD ARGUMENTS</text>
+
+  <rect x="740" y="90" width="196" height="44" rx="10" fill="#eaeef2" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="838" y="108" text-anchor="middle" class="tt mono">exit 4</text>
+  <text x="838" y="126" text-anchor="middle" class="ev mono">NO OCR ENGINE</text>
+
+  <!-- ===== polling loop ===== -->
+  <rect x="20" y="160" width="920" height="1126" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+  <text x="36" y="185" class="h">每一輪</text>
+  <text x="90" y="185" class="s">直到 <tspan class="mono">-TimeoutSec</tspan> 用完</text>
+
+  <!-- edges in the loop (drawn first so boxes sit on top) -->
+  <line x1="464" y1="140" x2="464" y2="180" class="edge" marker-end="url(#ah)"/>
+  <line x1="594" y1="204" x2="738" y2="204" class="edge" marker-end="url(#ah)"/>
+  <line x1="464" y1="226" x2="464" y2="248" class="edge" marker-end="url(#ah)"/>
+  <line x1="464" y1="308" x2="464" y2="330" class="edge" marker-end="url(#ah)"/>
+  <line x1="694" y1="363" x2="738" y2="363" class="edge" marker-end="url(#ah)"/>
+  <line x1="464" y1="394" x2="464" y2="426" class="edge" marker-end="url(#ah)"/>
+  <path d="M334 450 H183 V506" class="edge" marker-end="url(#ah)"/>
+  <path d="M594 450 H748 V506" class="edge" marker-end="url(#ah)"/>
+  <line x1="318" y1="537" x2="626" y2="537" class="edge" marker-end="url(#ah)"/>
+  <line x1="183" y1="566" x2="183" y2="588" class="edge" marker-end="url(#ah)"/>
+  <path d="M318 700 H392 V778" class="edge" marker-end="url(#ah)"/>
+  <line x1="100" y1="740" x2="100" y2="1076" class="edge" marker-end="url(#ah)"/>
+  <line x1="748" y1="566" x2="748" y2="588" class="edge" marker-end="url(#ah)"/>
+  <line x1="748" y1="682" x2="748" y2="708" class="edge" marker-end="url(#ah)"/>
+  <path d="M628 636 H606 V796 H664 V810" class="edge" marker-end="url(#ah)"/>
+  <path d="M868 650 H924 V1076" class="edge" marker-end="url(#ah)"/>
+  <line x1="868" y1="743" x2="924" y2="743" class="edge"/>
+  <line x1="748" y1="776" x2="748" y2="810" class="edge" marker-end="url(#ah)"/>
+  <line x1="628" y1="845" x2="576" y2="845" class="edge" marker-end="url(#ah)"/>
+  <line x1="812" y1="878" x2="812" y2="1076" class="edge" marker-end="url(#ah)"/>
+  <line x1="420" y1="854" x2="420" y2="900" class="edge" marker-end="url(#ah)"/>
+  <line x1="530" y1="854" x2="530" y2="900" class="edge" marker-end="url(#ah)"/>
+  <path d="M48 1240 H34 V204 H332" class="edge" marker-end="url(#ah)"/>
+
+  <!-- N1 -->
+  <rect x="334" y="182" width="260" height="44" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="464" y="209" text-anchor="middle" class="q">Allegro 行程還在嗎？</text>
+
+  <!-- N2 -->
+  <rect x="244" y="250" width="440" height="58" rx="10" fill="#ffffff" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="464" y="273" text-anchor="middle" class="b">列出這個行程可見的頂層視窗，面積最大的是主視窗</text>
+  <text x="464" y="295" text-anchor="middle" class="s">不在的視窗清掉按鍵次數與 <tspan class="mono">STUCK</tspan> 記號；一個都沒有就等下一輪</text>
+
+  <!-- N3 -->
+  <rect x="234" y="332" width="460" height="62" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="464" y="356" text-anchor="middle" class="q">主視窗標題有板名，而且沒有其他可見視窗嗎？</text>
+  <text x="464" y="379" text-anchor="middle" class="s"><tspan class="mono">-DesignName</tspan> 逐字、不分大小寫比對；省略時看有沒有「<tspan class="mono">: </tspan>」</text>
+
+  <!-- N4 -->
+  <rect x="334" y="428" width="260" height="44" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="464" y="455" text-anchor="middle" class="q">這個視窗的 class 是 <tspan class="mono">#32770</tspan> 嗎？</text>
+
+  <!-- left lane: #32770 read from its controls -->
+  <rect x="48" y="508" width="270" height="58" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="183" y="532" text-anchor="middle" class="q">控制項裡有文字或 <tspan class="mono">Button</tspan> 嗎？</text>
+  <text x="183" y="553" text-anchor="middle" class="s"><tspan class="mono">WM_GETTEXT</tspan> 讀可見控制項的文字</text>
+
+  <rect x="48" y="590" width="270" height="150" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="183" y="613" text-anchor="middle" class="q">對到 <tspan class="mono">SPMHDB-212</tspan> 規則，</text>
+  <text x="183" y="632" text-anchor="middle" class="q">而且下列全部成立嗎？</text>
+  <text x="62" y="655" class="s">・可見的 <tspan class="mono">Button</tspan> 控制項剛好一個</text>
+  <text x="62" y="673" class="s">・它是啟用中的 <tspan class="mono">push button</tspan></text>
+  <text x="62" y="691" class="s">・按鈕文字是 <tspan class="mono">OK</tspan> 或「確定」</text>
+  <text x="62" y="709" class="s">・其他控制項只有 <tspan class="mono">Static</tspan> 與唯讀 <tspan class="mono">Edit</tspan></text>
+  <text x="62" y="730" class="s">鎖檔、舊版升級規則在 <tspan class="mono">#32770</tspan> 不套用</text>
+
+  <!-- right lane: OCR -->
+  <rect x="628" y="508" width="240" height="58" rx="10" fill="#ffffff" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="748" y="531" text-anchor="middle" class="b" style="font-size:12.5px"><tspan class="mono">PrintWindow</tspan> 擷取、反色、放大 2 倍</text>
+  <text x="748" y="551" text-anchor="middle" class="s">交給 <tspan class="mono">Windows.Media.Ocr</tspan> 辨識</text>
+
+  <rect x="628" y="590" width="240" height="92" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="748" y="612" text-anchor="middle" class="q">對到哪一條規則？</text>
+  <text x="748" y="633" text-anchor="middle" class="s"><tspan class="mono">SPMHDB-212</tspan> 還要字裡只有一個 <tspan class="mono">OK</tspan>、</text>
+  <text x="748" y="650" text-anchor="middle" class="s">沒有其他按鈕字</text>
+  <text x="748" y="671" text-anchor="middle" class="s">用 OCR 讀的 <tspan class="mono">#32770</tspan> 一律算沒對到</text>
+
+  <rect x="628" y="710" width="240" height="66" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="748" y="732" text-anchor="middle" class="q">鎖檔判定是 <tspan class="mono">OVERRIDE</tspan> 嗎？</text>
+  <text x="748" y="752" text-anchor="middle" class="s">鎖檔的 <tspan class="mono">HOST</tspan> 是本機，而且</text>
+  <text x="748" y="768" text-anchor="middle" class="s"><tspan class="mono">PID</tspan>＋<tspan class="mono">PROGRAM</tspan> 對應的行程不在</text>
+
+  <rect x="628" y="812" width="240" height="66" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="748" y="834" text-anchor="middle" class="q">OCR 字裡找得到按鈕字嗎？</text>
+  <text x="748" y="854" text-anchor="middle" class="s">鎖檔與舊版升級找 <tspan class="mono">Yes</tspan>，</text>
+  <text x="748" y="870" text-anchor="middle" class="s"><tspan class="mono">SPMHDB-212</tspan> 找 <tspan class="mono">OK</tspan></text>
+
+  <!-- middle: press limit -->
+  <rect x="350" y="780" width="224" height="74" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="462" y="803" text-anchor="middle" class="q">同一個視窗＋同一條規則，</text>
+  <text x="462" y="822" text-anchor="middle" class="q">已經按過 3 次了嗎？</text>
+  <text x="462" y="843" text-anchor="middle" class="s">次數只看視窗與規則，不看文字</text>
+
+  <rect x="136" y="902" width="340" height="150" rx="10" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+  <text x="306" y="924" text-anchor="middle" class="q">按下，次數加 1</text>
+  <text x="150" y="946" class="s"><tspan class="mono">#32770</tspan>：把 <tspan class="mono">WM_COMMAND</tspan>（<tspan class="mono">BN_CLICKED</tspan>）</text>
+  <text x="150" y="963" class="s"><tspan class="mono">PostMessage</tspan> 給按鈕的父視窗</text>
+  <text x="150" y="983" class="s">OCR 讀的：在按鈕字的位置 <tspan class="mono">PostMessage</tspan></text>
+  <text x="150" y="1000" class="s mono">WM_MOUSEMOVE、WM_LBUTTONDOWN／UP</text>
+  <text x="150" y="1022" class="ev mono">HANDLED &lt;規則&gt; -&gt; &lt;按鈕&gt;</text>
+  <text x="150" y="1040" class="s">第 2、3 次加上 <tspan class="mono">[press n/3]</tspan>；按完等 1.5 秒</text>
+
+  <rect x="496" y="902" width="236" height="80" rx="10" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5"/>
+  <text x="614" y="926" text-anchor="middle" class="q">印一次 <tspan class="mono">STUCK</tspan></text>
+  <text x="614" y="948" text-anchor="middle" class="s">之後不再按這個對話框</text>
+  <text x="614" y="967" text-anchor="middle" class="s">逾時時還開著就是 <tspan class="mono">exit 3</tspan></text>
+
+  <!-- report only -->
+  <rect x="48" y="1078" width="888" height="118" rx="10" fill="#fff8c5" stroke="#9a6700" stroke-width="1.5"/>
+  <text x="64" y="1101" class="q">只回報、不按，對話框保持原狀；同一個視窗的文字變了才再印一次</text>
+  <text x="64" y="1124" class="ev mono">DIALOG '&lt;標題&gt;' #32770: &lt;文字&gt;</text>
+  <text x="400" y="1124" class="s">讀控制項的 <tspan class="mono">#32770</tspan>，整段文字比對</text>
+  <text x="64" y="1144" class="ev mono">DIALOG '&lt;標題&gt;' #32770 (OCR): &lt;OCR 文字&gt;</text>
+  <text x="400" y="1144" class="s">用 OCR 讀的 <tspan class="mono">#32770</tspan></text>
+  <text x="64" y="1164" class="ev mono">DIALOG '&lt;標題&gt;' [REPORT:…]: &lt;OCR 文字&gt;</text>
+  <text x="400" y="1164" class="s">鎖檔判定不是 <tspan class="mono">OVERRIDE</tspan></text>
+  <text x="64" y="1184" class="ev mono">DIALOG '&lt;標題&gt;': &lt;OCR 文字&gt;</text>
+  <text x="400" y="1184" class="s">其他用 OCR 讀的視窗</text>
+  <path d="M556 1133 H562 V1189 H556" fill="none" stroke="#9a6700" stroke-width="1.2"/>
+  <text x="572" y="1165" class="s">用 OCR 讀的，只比英數字</text>
+
+  <!-- end of round / read error -->
+  <rect x="48" y="1216" width="400" height="48" rx="10" fill="#ffffff" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="248" y="1245" text-anchor="middle" class="b">這一輪的視窗都處理過：等 1 秒，再從頭開始</text>
+
+  <rect x="468" y="1216" width="468" height="52" rx="10" fill="#ffffff" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="484" y="1237" class="b">讀取時丟出例外：印 <tspan class="mono">READ ERROR '&lt;標題&gt;': &lt;訊息&gt;</tspan></text>
+  <text x="484" y="1257" class="s">同一個視窗只印一次，接著處理下一個視窗</text>
+
+  <!-- loop edge labels -->
+  <text x="666" y="197" text-anchor="middle" class="lab">不在</text>
+  <text x="478" y="242" class="lab">還在</text>
+  <text x="716" y="354" text-anchor="middle" class="lab">是</text>
+  <text x="478" y="415" class="lab">否：其餘視窗逐一處理</text>
+  <text x="258" y="443" text-anchor="middle" class="lab">是：讀控制項</text>
+  <text x="675" y="443" text-anchor="middle" class="lab">否：用 OCR 讀</text>
+  <text x="476" y="529" text-anchor="middle" class="lab">沒有文字，也沒有 <tspan class="mono">Button</tspan></text>
+  <text x="197" y="582" class="lab">有</text>
+  <text x="340" y="693" class="lab">是</text>
+  <text x="108" y="762" class="lab">否</text>
+  <text x="762" y="700" class="lab mono">design lock</text>
+  <text x="598" y="652" text-anchor="end" class="lab mono">release update、</text>
+  <text x="598" y="669" text-anchor="end" class="lab mono">product tier notice</text>
+  <text x="896" y="643" text-anchor="middle" class="lab">沒對到</text>
+  <text x="896" y="736" text-anchor="middle" class="lab">否</text>
+  <text x="762" y="798" class="lab">是</text>
+  <text x="611" y="838" text-anchor="middle" class="lab">找到</text>
+  <text x="820" y="900" class="lab">找不到</text>
+  <text x="428" y="881" class="lab">否</text>
+  <text x="538" y="881" class="lab">是</text>
+
+  <!-- exits from the loop -->
+  <rect x="740" y="182" width="196" height="44" rx="10" fill="#eaeef2" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="838" y="200" text-anchor="middle" class="tt mono">exit 1</text>
+  <text x="838" y="218" text-anchor="middle" class="ev mono">EXITED pid=&lt;pid&gt;</text>
+
+  <rect x="740" y="341" width="196" height="44" rx="10" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+  <text x="838" y="359" text-anchor="middle" class="tt mono">exit 0</text>
+  <text x="838" y="377" text-anchor="middle" class="ev mono">READY '&lt;標題&gt;'</text>
+
+  <!-- ===== timeout ===== -->
+  <line x1="95" y1="1286" x2="95" y2="1348" class="edge" marker-end="url(#ah)"/>
+  <text x="108" y="1313" class="s"><tspan class="mono">-TimeoutSec</tspan> 用完（預設 240 秒）</text>
+  <line x1="150" y1="1368" x2="198" y2="1368" class="edge" marker-end="url(#ah)"/>
+  <line x1="600" y1="1360" x2="698" y2="1360" class="edge" marker-end="url(#ah)"/>
+  <line x1="600" y1="1410" x2="698" y2="1410" class="edge" marker-end="url(#ah)"/>
+
+  <rect x="40" y="1350" width="110" height="36" rx="18" fill="#eaeef2" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="95" y="1373" text-anchor="middle" class="q">逾時</text>
+
+  <rect x="200" y="1332" width="400" height="104" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="400" y="1356" text-anchor="middle" class="q">再列一次視窗，有沒處理的對話框嗎？</text>
+  <text x="216" y="1378" class="s">・印過 <tspan class="mono">DIALOG</tspan>，之後沒有被腳本按掉（視窗關掉了也算）</text>
+  <text x="216" y="1397" class="s">・按過，而且視窗還開著（不論有沒有印成 <tspan class="mono">STUCK</tspan>）</text>
+  <text x="216" y="1416" class="s">・只印過 <tspan class="mono">READ ERROR</tspan> 的視窗不算</text>
+
+  <text x="640" y="1352" text-anchor="middle" class="lab">有</text>
+  <text x="640" y="1402" text-anchor="middle" class="lab">沒有</text>
+
+  <rect x="700" y="1338" width="240" height="44" rx="10" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5"/>
+  <text x="820" y="1356" text-anchor="middle" class="tt mono">exit 3</text>
+  <text x="820" y="1374" text-anchor="middle" class="mono" style="font-size:11px">TIMEOUT with unhandled dialog(s)</text>
+
+  <rect x="700" y="1388" width="240" height="44" rx="10" fill="#eaeef2" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="820" y="1406" text-anchor="middle" class="tt mono">exit 2</text>
+  <text x="820" y="1424" text-anchor="middle" class="ev mono">TIMEOUT</text>
+</svg>

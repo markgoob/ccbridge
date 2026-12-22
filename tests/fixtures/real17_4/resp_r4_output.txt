@@ -1,0 +1,13 @@
+CCBRIDGE/1
+seq: 4-dddddddd
+status: ok
+bridge: 2
+claim: 1789755321-4
+capture: yes
+---OUTPUT---
+line one
+line two
+
+---RESULT---
+("done")
+---END---

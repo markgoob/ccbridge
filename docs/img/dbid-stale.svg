@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 330" width="960" height="330" role="img" aria-labelledby="t d">
+  <title id="t">dbid 不跨呼叫存活</title>
+  <desc id="d">每次 bridge 呼叫都是獨立的 SKILL 執行。跨呼叫保存 dbid，第二次會印出 dbid:removed，那只表示 handle 失效，物件可能仍在資料庫，要用鍵值重查。要保存可重新查詢的鍵值，例如 net 名稱、座標或 property。</desc>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#57606a"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, "Segoe UI", "Noto Sans TC", "Microsoft JhengHei", sans-serif; fill: #1f2328; }
+      .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, "SFMono-Regular", monospace; }
+      .h { font-size: 16px; font-weight: 700; }
+      .k { font-size: 13px; font-weight: 700; fill: #59636e; }
+      .b { font-size: 13px; }
+      .s { font-size: 12.5px; fill: #59636e; }
+      .edge { stroke: #57606a; stroke-width: 2; fill: none; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="329" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+
+  <!-- left: store dbid -->
+  <rect x="20" y="20" width="450" height="290" rx="10" fill="#ffffff" stroke="#cf222e" stroke-width="1.5"/>
+  <text x="40" y="48" class="h" style="fill:#a40e26">存 dbid，下一次呼叫就失效</text>
+
+  <rect x="40" y="66" width="410" height="62" rx="8" fill="#eaeef2" stroke="#8c959f"/>
+  <text x="56" y="88" class="k">第 1 次呼叫</text>
+  <text x="56" y="110" class="b">建立或選到物件，拿到它的 <tspan class="mono">dbid</tspan>，把它存起來</text>
+
+  <line x1="245" y1="128" x2="245" y2="158" class="edge" marker-end="url(#ah)"/>
+
+  <rect x="40" y="160" width="410" height="62" rx="8" fill="#ffebe9" stroke="#cf222e"/>
+  <text x="56" y="182" class="k">第 2 次呼叫</text>
+  <text x="56" y="204" class="b">拿存起來的 <tspan class="mono">dbid</tspan> 去印，得到 <tspan class="mono" style="font-weight:700">dbid:removed</tspan></text>
+
+  <text x="40" y="250" class="b">看起來像寫入被復原，其實不是：</text>
+  <text x="40" y="272" class="s">每次 bridge 呼叫是獨立的 SKILL 執行，handle 失效了，</text>
+  <text x="40" y="290" class="s">物件可能還在資料庫裡，要用鍵值重查。</text>
+
+  <!-- right: store re-queryable key -->
+  <rect x="490" y="20" width="450" height="290" rx="10" fill="#ffffff" stroke="#1a7f37" stroke-width="1.5"/>
+  <text x="510" y="48" class="h" style="fill:#116329">存可重查的鍵值</text>
+
+  <rect x="510" y="66" width="410" height="62" rx="8" fill="#eaeef2" stroke="#8c959f"/>
+  <text x="526" y="88" class="k">第 1 次呼叫</text>
+  <text x="526" y="110" class="b">記下 net 名稱、座標或 property，不存 <tspan class="mono">dbid</tspan></text>
+
+  <line x1="715" y1="128" x2="715" y2="158" class="edge" marker-end="url(#ah)"/>
+
+  <rect x="510" y="160" width="410" height="62" rx="8" fill="#dafbe1" stroke="#1a7f37"/>
+  <text x="526" y="182" class="k">第 2 次呼叫</text>
+  <text x="526" y="204" class="b">用鍵值重新查，拿到當次有效的 <tspan class="mono">dbid</tspan></text>
+
+  <text x="510" y="250" class="b">或用 selection API 重新抓：</text>
+  <text x="510" y="272" class="s mono">axlClearSelSet()  axlSetFindFilter(…)</text>
+  <text x="510" y="290" class="s mono">axlAddSelectAll()  sel = axlGetSelSet()</text>
+</svg>

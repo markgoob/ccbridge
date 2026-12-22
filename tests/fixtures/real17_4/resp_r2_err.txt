@@ -1,0 +1,12 @@
+CCBRIDGE/1
+seq: 2-bbbbbbbb
+status: ok
+bridge: 2
+claim: 1789755321-2
+capture: yes
+---OUTPUT---
+*Error* eval: undefined function - p1Undefined
+
+---RESULT---
+ccBridgeReqError
+---END---
