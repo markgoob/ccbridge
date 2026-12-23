@@ -1,11 +1,14 @@
 """Base class for every offline ccbridge test.
 
-Offline tests must never reach the live bridge: not C:\\SPB_Data\\ccbridge,
+Offline tests must never reach the live bridge: not the default IO directory
+<USERPROFILE>/.ccbridge/<computer name>, not the former one in C:\\SPB_Data,
 not allegro_sendcmd, not a running Allegro. SafeTestCase makes that
 structural rather than a matter of care:
 
-  * CCBRIDGE_TEST=1 is set, so bridge_io refuses any path under C:\\SPB_Data
-    (and so does evaluate(), before it touches the disk);
+  * CCBRIDGE_TEST=1 is set, so bridge_io refuses any path under C:\\SPB_Data or
+    the live <USERPROFILE>\\.ccbridge (and so does evaluate(), before it touches
+    the disk). tempfile.gettempdir() is inside the profile too, but not under
+    .ccbridge, so it stays allowed;
   * every IO directory comes from make_iodir(), which asserts it is under
     tempfile.gettempdir();
   * allegro_eval.find_sendcmd, allegro_eval.running_allegro_dirs and

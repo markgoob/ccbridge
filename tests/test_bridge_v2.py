@@ -4,7 +4,7 @@ Run from the repository root:
 
     python -m unittest discover -s tests -v
 
-No Allegro, no sendcmd, no C:\\SPB_Data: every class inherits SafeTestCase
+No Allegro, no sendcmd, no live IO directory: every class inherits SafeTestCase
 (tests/_safety.py). The SKILL side is modelled by tests/fake_allegro.py; the
 real ccbridge.il is checked statically at the end of this file.
 """
@@ -2607,6 +2607,357 @@ class LiveHarnessRefuses(SafeTestCase):
         for name in ("_run", "_out", "ccb2_run", "ccb2_out"):
             self.assertRegex(sent[0], name + r' = "[^"]*/ccbT-canary-[0-9a-f]{8}\.txt"')
         self.assertEqual([n for n in os.listdir(d) if n.startswith("ccbT-canary")], [])
+
+
+# ============================================================ per-user IO directory
+
+def same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+BAD_PROFILES = (None, "", "profile", r"\profile", "/profile", "C:", "C:profile",
+                r"\\server\share\profile", r"%SystemDrive%\profile")
+
+
+class DefaultIoDir(FakeCase):
+
+    def patch_env(self, **values) -> None:
+        p = mock.patch.dict(os.environ)
+        p.start()
+        self.addCleanup(p.stop)
+        for name, value in values.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
+
+    def empty_cwd(self) -> str:
+        """Move into a fresh directory, so a CWD-relative write shows up there."""
+        d = self.make_iodir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(d)
+        return d
+
+    def not_sent(self, **kw) -> str:
+        with self.assertRaises(allegro_eval.BridgeError) as cm:
+            allegro_eval.evaluate("t", send=False, timeout=0.2, **kw)
+        text = str(cm.exception)
+        self.assertTrue(text.startswith("NOT SENT:"), text)
+        return text
+
+    def test_default_is_per_user_and_per_machine(self):
+        profile = os.environ["USERPROFILE"]
+        self.assertTrue(same_path(os.path.dirname(os.path.dirname(allegro_eval.IO_DIR)), profile),
+                        allegro_eval.IO_DIR)
+        self.assertEqual(os.path.basename(os.path.dirname(allegro_eval.IO_DIR)), ".ccbridge")
+        self.assertEqual(os.path.basename(allegro_eval.IO_DIR).lower(),
+                         os.environ["COMPUTERNAME"].lower())
+        self.assertFalse(allegro_eval.IO_DIR.lower().startswith(r"c:\spb_data"))
+        # The name comes from Windows, not from a variable a host may have dropped.
+        self.patch_env(COMPUTERNAME=None)
+        self.assertEqual(bridge_io.default_iodir(), allegro_eval.IO_DIR)
+
+    def test_unusable_profile_or_name_gives_no_directory(self):
+        for bad in BAD_PROFILES:
+            self.patch_env(USERPROFILE=bad)
+            self.assertEqual(bridge_io.default_iodir(), "", repr(bad))
+        for good in (r"C:\work a", "C:/work a", "C:\\work a\\"):
+            self.patch_env(USERPROFILE=good)
+            self.assertEqual(os.path.dirname(bridge_io.default_iodir()), r"C:\work a\.ccbridge")
+        with mock.patch.object(bridge_io, "_computer_name", lambda: ""):
+            self.assertEqual(bridge_io.default_iodir(), "")
+
+    def test_import_without_a_profile_sends_nothing(self):
+        # IO_DIR and evaluate()'s default are fixed at import: a fresh process.
+        cwd = self.make_iodir()
+        code = (f"import sys; sys.path.insert(0, {ROOT!r})\n"
+                "import allegro_eval as ae\n"
+                "print(repr(ae.IO_DIR))\n"
+                "try: ae.evaluate('t', send=False, timeout=0.2)\n"
+                "except ae.BridgeError as exc: print(exc)\n")
+        for bad in (None, "", "profile"):
+            env = {k: v for k, v in os.environ.items() if k.upper() != "USERPROFILE"}
+            env.update({"CCBRIDGE_TEST": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+            if bad is not None:
+                env["USERPROFILE"] = bad
+            out = subprocess.run([sys.executable, "-c", code], cwd=cwd, env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 timeout=60)
+            lines = out.stdout.splitlines()
+            self.assertEqual(lines[:1], ["''"], out.stdout + out.stderr)
+            self.assertTrue(lines[1].startswith("NOT SENT:"), lines)
+            self.assertEqual(os.listdir(cwd), [], repr(bad))
+
+    def test_empty_iodir_is_not_sent_and_writes_nothing(self):
+        cwd = self.empty_cwd()
+        self.assertIn("USERPROFILE", self.not_sent(iodir=""))
+        with mock.patch("sys.stderr") as err:
+            self.assertEqual(allegro_eval.main(["t", "--iodir", "", "--no-send",
+                                                "--timeout", "0.2"]), 2)
+        printed = "".join(str(c.args[0]) for c in err.write.call_args_list if c.args)
+        self.assertIn("NOT SENT:", printed)
+        self.assertEqual(os.listdir(cwd), [])
+
+    def test_missing_profile_folder_is_not_sent_and_not_created(self):
+        cwd = self.empty_cwd()
+        profile = os.path.join(self.make_iodir(), "no_such_user")
+        self.patch_env(USERPROFILE=profile)
+        with mock.patch.object(allegro_eval, "IO_DIR", bridge_io.default_iodir()):
+            for spelling in (allegro_eval.IO_DIR, allegro_eval.IO_DIR.replace("\\", "/"),
+                             allegro_eval.IO_DIR.upper() + "\\"):
+                self.assertIn("no_such_user", self.not_sent(iodir=spelling))
+        self.assertFalse(os.path.exists(profile), "the bridge must never create a profile folder")
+        self.assertEqual(os.listdir(cwd), [])
+
+    def test_default_directory_is_created_inside_an_existing_profile(self):
+        self.short_linger()
+        profile = self.make_iodir()
+        self.patch_env(USERPROFILE=profile)
+        io_dir = bridge_io.default_iodir()
+        with mock.patch.object(allegro_eval, "IO_DIR", io_dir):
+            for _ in range(2):                       # created, then already there
+                with self.assertRaises(allegro_eval.BridgeError) as cm:
+                    allegro_eval.evaluate("t", iodir=io_dir, send=False, timeout=0.2)
+                self.assertTrue(str(cm.exception).startswith("NOT RUN:"), cm.exception)
+        self.assertEqual(os.listdir(profile), [".ccbridge"])
+        self.assertTrue(os.path.isfile(os.path.join(io_dir, "seq.counter")))
+
+    def test_no_directory_never_means_the_current_directory(self):
+        cwd = self.empty_cwd()
+        write_state_file(cwd, session=self.start_epoch + 5)
+        bridge_io.save_client_state(cwd, {"v1_stop": {
+            "channel": "rw", "seq": "3-0000beef", "time": time.time(), "holders": [],
+            "leftover": "held"}})
+        for name in ("enable", "req.il", "out.tmp", "resp.txt", "resp.done"):
+            with open(name, "w") as fh:
+                fh.write("planted")
+        before = {n: slurp(n) for n in os.listdir(cwd)}
+
+        self.assertNotIn("session", allegro_eval.state_summary(""))
+        self.assertIsNone(allegro_eval.v1_stop_line(""))
+        with mock.patch.object(allegro_eval, "running_allegro_dirs", lambda: []):
+            self.assertFalse(any(allegro_eval.transport_state("").values()))
+        text = allegro_eval.diagnose_timeout("", "9-00000000", False, 5.0, time.time() - 9, "")
+        self.assertIn("no IO directory", text)
+        self.assertNotIn("poller", text)
+        allegro_eval.clear("")
+
+        import indexer
+        import live_v2
+        with mock.patch.object(allegro_eval, "IO_DIR", ""), \
+                mock.patch.object(mcp_server, "find_sendcmd", lambda: "fake.exe"):
+            status = mcp_server.tool_status({})
+            with mock.patch("sys.stderr") as err:
+                self.assertEqual(indexer.main(["--api-index", "--out", "x.json"]), 1)
+        self.assertIn("NOT SENT:", "".join(str(c.args[0]) for c in err.write.call_args_list))
+        self.assertIn("IO directory: none", status)
+        self.assertIn("USERPROFILE", status)
+        self.assertNotIn("present", status)
+        self.assertNotIn("v2 session", status)
+        self.assertNotIn("v1 stop note", status)
+        self.assertIn("NOT SENT:", status)
+        with self.assertRaises(allegro_eval.BridgeError):
+            live_v2.probe_drawing("", False)
+        self.assertEqual({n: slurp(n) for n in os.listdir(cwd)}, before)
+
+    def test_status_names_the_directory_in_use(self):
+        d = self.make_iodir()
+        open(os.path.join(d, "enable"), "w").close()
+        with mock.patch.object(allegro_eval, "IO_DIR", d), \
+                mock.patch.object(mcp_server, "find_sendcmd", lambda: "fake.exe"), \
+                mock.patch.object(mcp_server, "evaluate", lambda *a, **k: {
+                    "result": "t", "warnings": []}):
+            lines = mcp_server.tool_status({}).splitlines()
+        self.assertIn(f"IO directory: {d}", lines)
+        marker = [ln for ln in lines if ln.startswith("enable marker: ")]
+        self.assertTrue(marker[0].startswith("enable marker: present in the IO directory"), marker)
+
+
+class OldDirectoryHint(SafeTestCase):
+    """A loaded ccbridge.il from before the move keeps polling the old directory."""
+
+    PHRASE = "restart Allegro"
+
+    def setUp(self):
+        super().setUp()
+        self.io, self.old = self.make_iodir(), self.make_iodir()
+        for name, value in (("IO_DIR", self.io), ("OLD_IO_DIR", self.old)):
+            p = mock.patch.object(allegro_eval, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.since = time.time() - 60
+        self.old_state = write_state_file(self.old)
+        self.touch(+5)
+
+    def touch(self, offset: float) -> None:
+        os.utime(self.old_state, (self.since + offset, self.since + offset))
+
+    def diag(self, iodir=None, live=True) -> str:
+        # Every path here is a temp directory, so the guard may be off.
+        with mock.patch.dict(os.environ, {"CCBRIDGE_TEST": "0" if live else "1"}):
+            return allegro_eval.diagnose_timeout(iodir or self.io, "9-00000000", False, 5.0,
+                                                 self.since, "")
+
+    def test_newer_old_state_is_reported_as_unverified(self):
+        hits = [ln for ln in self.diag().splitlines() if self.old in ln]
+        self.assertEqual(len(hits), 1, hits)
+        for part in ("unverified", "ccbridge.il", self.PHRASE):
+            self.assertIn(part, hits[0])
+
+    def test_older_or_absent_old_state_is_not(self):
+        self.touch(-5)
+        self.assertNotIn(self.old, self.diag())
+        os.remove(self.old_state)
+        self.assertNotIn(self.old, self.diag())
+
+    def test_custom_iodir_is_not_diagnosed_this_way(self):
+        self.assertNotIn(self.old, self.diag(self.make_iodir()))
+
+    def test_the_old_file_is_only_lstat_ed(self):
+        real_open, real_stat = open, os.stat
+
+        def watch(real):
+            def call(path, *a, **k):
+                if isinstance(path, str) and path.startswith(self.old):
+                    raise AssertionError(f"touched {path}")
+                return real(path, *a, **k)
+            return call
+        with mock.patch("builtins.open", watch(real_open)), \
+                mock.patch.object(os, "open", watch(os.open)), \
+                mock.patch.object(os, "stat", watch(real_stat)):
+            self.assertIn(self.old, self.diag())
+
+    def test_skipped_under_the_test_switch(self):
+        seen = []
+        real = os.lstat
+        with mock.patch.object(os, "lstat", lambda p, *a, **k: seen.append(p) or real(p, *a, **k)):
+            self.assertNotIn(self.old, self.diag(live=False))
+        self.assertEqual([p for p in seen if str(p).startswith(self.old)], [])
+
+    def test_the_old_directory_is_the_former_default(self):
+        self.assertIn('OLD_IO_DIR = r"C:\\SPB_Data\\ccbridge"',
+                      slurp(os.path.join(ROOT, "allegro_eval.py")))
+
+
+class ProfileGuard(SafeTestCase):
+
+    def live(self) -> str:
+        return os.path.join(os.path.abspath(os.environ["USERPROFILE"]), ".ccbridge")
+
+    def test_live_profile_directory_and_its_aliases_are_refused(self):
+        live = self.live()
+        drive, rest = live[0], live[3:]
+        with mock.patch.dict(os.environ, {"COMPUTERNAME": "TESTHOST"}):
+            forms = [live, live.upper(), live.replace("\\", "/"), live + r"\HOST\req.il",
+                     "\\\\?\\" + live, "\\\\.\\" + live + r"\HOST",
+                     f"\\\\?\\UNC\\localhost\\{drive}$\\{rest}",
+                     f"\\\\localhost\\{drive}$\\{rest}", f"\\\\127.0.0.1\\{drive}$\\{rest}",
+                     f"\\\\::1\\{drive}$\\{rest}", f"\\\\testhost\\{drive}$\\{rest}\\HOST"]
+            # The pure check first, so a broken guard never reaches the disk.
+            for form in forms:
+                self.assertTrue(bridge_io._under_live_root(form), form)
+            for form in forms:
+                with self.assertRaises(bridge_io.LiveDirRefused, msg=form):
+                    bridge_io.guard_path(form)
+        d = self.make_iodir()
+        with mock.patch.object(os.path, "realpath", lambda p, **k: live + r"\HOST"):
+            with self.assertRaises(bridge_io.LiveDirRefused):
+                bridge_io.guard_path(d)                       # a junction that leads there
+
+    def test_neighbours_stay_allowed(self):
+        self.assertFalse(bridge_io._under_live_root(self.live() + "2"))
+        self.assertFalse(bridge_io._under_live_root(os.environ["USERPROFILE"]))
+        bridge_io.guard_path(self.make_iodir())
+
+    def test_patching_the_profile_does_not_move_the_guard(self):
+        live = self.live()
+        with mock.patch.dict(os.environ, {"USERPROFILE": self.make_iodir()}):
+            for path in (live, r"C:\SPB_Data\ccbridge", allegro_eval.IO_DIR):
+                self.assertTrue(bridge_io._under_live_root(path), path)
+                with self.assertRaises(bridge_io.LiveDirRefused, msg=path):
+                    bridge_io.guard_path(path)
+            bridge_io.guard_path(bridge_io.default_iodir())   # the patched one is a temp dir
+
+
+class SkillIoDir(SkillSource, SafeTestCase):
+
+    def test_builds_the_same_path_as_python(self):
+        body = self.defun_raw("ccBridgeDefaultDir")
+        env = dict(re.findall(r'(ccb2_\w+) = getShellEnvVar\("(\w+)"\)', body))
+        parts = re.search(r'return\(strcat\((ccb2_\w+) "([^"]*)" (ccb2_\w+)\)\)', body)
+        self.assertIsNotNone(parts, body)
+        self.assertEqual((env[parts.group(1)], env[parts.group(3)]),
+                         ("USERPROFILE", "COMPUTERNAME"))
+        built = (os.environ["USERPROFILE"] + parts.group(2) + os.environ["COMPUTERNAME"])
+        self.assertTrue(same_path(built, bridge_io.default_iodir()), built)
+        self.assertRegex(self.code(), r"(?m)^ccBridgeDir = ccBridgeDefaultDir\(\)$")
+        self.assertNotIn("SPB_Data", self.comments_only_blanked())
+
+    def test_unusable_profile_gives_nil_and_no_slash_is_rewritten(self):
+        body = self.defun_raw("ccBridgeDefaultDir")
+        built = body.index("return(strcat(")
+        for guard in ("unless( and( stringp(ccb2_home) stringp(ccb2_host)) return(nil))",
+                      "unless( and( greaterp(strlen(ccb2_home) 2) greaterp(strlen(ccb2_host) 0))"
+                      " return(nil))",
+                      'unless( equal(substring(ccb2_home 2 1) ":") return(nil))',
+                      'unless( member(substring(ccb2_home 3 1) \'("/" "\\\\")) return(nil))'):
+            self.assertIn(guard, body)
+            self.assertLess(body.index(guard), built, guard)
+        letters = re.search(r'unless\( index\("([A-Za-z]+)" substring\(ccb2_home 1 1\)\) '
+                            r"return\(nil\)\)", body)
+        self.assertEqual(len(set(letters.group(1))), 52)
+        self.assertLess(letters.start(), built)
+        for fn in ("parseString", "buildString", "rexReplace", "pcreReplace"):
+            self.assertNotIn(fn, body)
+
+    def test_a_missing_directory_never_names_a_real_path(self):
+        # The load-time gate and anything else that builds a path without a
+        # directory gets a name Windows cannot hold, not "/req.il" and no error.
+        path = self.defun_raw("ccBridgePath")
+        stand_in = re.search(r'strcat\(if\( ccBridgeDir ccBridgeDir "([^"]*)"\) "/" ccb2_name\)',
+                             path)
+        self.assertIsNotNone(stand_in, path)
+        self.assertRegex(stand_in.group(1), r'[<>|?*]')
+
+    def test_every_entry_point_stops_without_a_directory(self):
+        first = {
+            "ccBridgeEnsureDir": "unless( ccBridgeDir return(nil))",
+            "ccBridgeWriteState": "unless( ccBridgeDir return(nil))",
+            "ccBridgePollBody": "unless( ccBridgeDir return(t))",
+            "ccBridgeExec": "unless( ccBridgeEnsureDir() return(nil))",
+            "ccBridgeWatch": "unless( ccBridgeEnsureDir() return(ccBridgeNoDir()))",
+        }
+        for name, guard in first.items():
+            with self.subTest(name):
+                body = self.defun(name)
+                statements = body[self.span(body, body.index("prog("))[0]:]
+                statements = statements[statements.index(")") + 1:].lstrip()
+                self.assertTrue(statements.startswith(guard), statements[:90])
+
+    def test_directory_is_created_one_level_at_a_time(self):
+        body = self.defun_raw("ccBridgeEnsureDir")
+        parent = body.index('errset(createDir(strcat(getShellEnvVar("USERPROFILE") "/.ccbridge")))')
+        gate = body.index("when( equal(ccBridgeDir ccBridgeDefaultDir())")
+        leaf = body.index("errset(createDir(ccBridgeDir))")
+        self.assertTrue(gate < parent < leaf < body.index("return(isDir(ccBridgeDir))"))
+        self.assertEqual(self.code().count("createDir("), 2)
+
+    def test_load_reports_a_missing_directory_once_and_still_registers(self):
+        code = self.code()
+        call = "unless( ccBridgeEnsureDir() ccBridgeNoDir())"
+        self.assertEqual(code.count(call), 1)
+        self.assertLess(code.index(call), code.index("axlCmdRegister("))
+        self.assertEqual(code.count("ccBridgeNoDir()"), 2, "load and ccbridgewatch only")
+        body = self.defun_raw("ccBridgeNoDir")
+        self.assertIn("USERPROFILE", body)
+        self.assertIn("COMPUTERNAME", body)
+        self.assertIn("return(nil)", body)
+
+    def test_change_log_records_the_move(self):
+        raw = self.raw()
+        entry = raw[raw.index("; 2026-12-23 "):raw.index("; 2026-09-19 ")]
+        self.assertGreaterEqual(entry.count("[*]"), 4)
+        for word in ("roaming", "0x5C", "USERPROFILE", "enable"):
+            self.assertIn(word, entry)
 
 
 if __name__ == "__main__":

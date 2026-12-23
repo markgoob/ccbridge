@@ -12,6 +12,11 @@
 ;   Allegro -> outside : plain text response file + .done marker, plus the
 ;                        poller.state heartbeat file
 ;
+; IO directory        : <USERPROFILE>/.ccbridge/<COMPUTERNAME>, private to one
+;                        user on one machine. Whoever can write it can run
+;                        SKILL in this session. The Python client builds the
+;                        same path (bridge_io.default_iodir).
+;
 ; Why files and not ipc*: Allegro does have the ipc* SKILL family. An earlier
 ; version of this header said it did not; that was wrong (a live 23.1 session
 ; had all 16 ipc* functions bound on 2026-08-21, and qtform uses
@@ -32,6 +37,27 @@
 ; Change log (newest first. [*] marks a deliberate design decision; without
 ; the recorded reason it would be "fixed" back.)
 ; -----------------------------------------------------------------------------
+;
+; 2026-12-23  The IO directory moves from C:/SPB_Data/ccbridge into the user's
+;             profile: <USERPROFILE>/.ccbridge/<COMPUTERNAME>
+;     [*] Per user, not a shared folder. Any account that can write req.il runs
+;       SKILL as the user of this session, and C:/SPB_Data usually inherits
+;       write access for every local account. A user profile does not, so the
+;       default is safe without changing any permission.
+;     [*] The computer name is part of the path. A roaming profile carries the
+;       folder to other machines, and the enable marker in it would then arm a
+;       poller on a machine whose user never opted in there.
+;     [*] USERPROFILE is used as it is, with mixed slashes (measured on 17.4:
+;       every file function used here accepts them). Do not rewrite \ to /
+;       byte by byte: 0x5C is also the second byte of some cp950 characters,
+;       so that would damage the path of a user with a Chinese account name.
+;     [*] Without a usable USERPROFILE and COMPUTERNAME, ccBridgeDir is nil and
+;       nothing arms or runs; the same when the directory cannot be created.
+;       There is no other directory to fall back to: a shared one would open
+;       the hole again, and an empty string would turn req.il into /req.il on
+;       the current drive. The commands still register, so typing them is
+;       harmless. The profile folder itself is never created here: a new
+;       folder under a drive root inherits write access for other accounts.
 ;
 ; 2026-09-19  v2: claim by rename before load; never stop polling on a
 ;             cleanup failure
@@ -115,7 +141,21 @@
 ; -----------------------------------------------------------------------------
 ;=============================================================================
 
-ccBridgeDir = "C:/SPB_Data/ccbridge"
+/* The IO directory: <USERPROFILE>/.ccbridge/<COMPUTERNAME>. USERPROFILE must start with a drive letter, a colon and a slash of either kind. Inputs: none. Returns: path string, or nil when either variable is unusable */
+defun( ccBridgeDefaultDir ()
+    prog( (ccb2_home ccb2_host)
+        ccb2_home = getShellEnvVar("USERPROFILE")
+        ccb2_host = getShellEnvVar("COMPUTERNAME")
+        unless( and( stringp(ccb2_home) stringp(ccb2_host)) return(nil))
+        unless( and( greaterp(strlen(ccb2_home) 2) greaterp(strlen(ccb2_host) 0)) return(nil))
+        unless( index("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" substring(ccb2_home 1 1)) return(nil))
+        unless( equal(substring(ccb2_home 2 1) ":") return(nil))
+        unless( member(substring(ccb2_home 3 1) '("/" "\\")) return(nil))
+        return(strcat(ccb2_home "/.ccbridge/" ccb2_host))
+    )
+)
+
+ccBridgeDir = ccBridgeDefaultDir()
 ccBridgeVersion = "2"
 
 ; Everything below survives a reload of this file (see the change log).
@@ -158,17 +198,35 @@ unless( boundp('ccBridgeSession)
 ; Every local and parameter below starts with ccb2_: SKILL binds them
 ; dynamically, and request code runs inside ccBridgeRun (see the change log).
 
-/* Builds an absolute path inside the bridge IO directory. Inputs: name (string). Returns: path string */
+/* Builds an absolute path inside the bridge IO directory. Without a directory the name starts with characters Windows does not allow in a file name, so it matches no file and none can be created. Inputs: name (string). Returns: path string */
 defun( ccBridgePath (ccb2_name)
-    strcat(ccBridgeDir "/" ccb2_name)
+    strcat(if( ccBridgeDir ccBridgeDir "<no-io-dir>") "/" ccb2_name)
 )
 
 /* Ensures the bridge IO directory exists. Inputs: none. Returns: t if usable, nil otherwise */
 defun( ccBridgeEnsureDir ()
     prog( ()
+        unless( ccBridgeDir return(nil))
         when( isDir(ccBridgeDir) return(t))
-        createDir(ccBridgeDir)
+        ; createDir makes one level only (measured on 17.4), so the parent of
+        ; the default directory comes first. The profile is never created.
+        when( equal(ccBridgeDir ccBridgeDefaultDir())
+            errset(createDir(strcat(getShellEnvVar("USERPROFILE") "/.ccbridge")))
+        )
+        errset(createDir(ccBridgeDir))
         return(isDir(ccBridgeDir))
+    )
+)
+
+/* Says on the console why there is no usable IO directory. Inputs: none. Returns: nil */
+defun( ccBridgeNoDir ()
+    prog( ()
+        if( ccBridgeDir then
+            axlMsgPut("ccbridge: the IO directory %s does not exist and could not be created; the bridge stays off" ccBridgeDir)
+        else
+            axlMsgPut("ccbridge: no IO directory: USERPROFILE must be a drive-letter path and COMPUTERNAME must not be empty; the bridge stays off")
+        )
+        return(nil)
     )
 )
 
@@ -389,6 +447,7 @@ defun( ccBridgeStateLines (ccb2_p ccb2_reason)
 /* Rewrites poller.state; the file mtime is the heartbeat. Inputs: reason (string). Returns: t, or nil if it could not be written */
 defun( ccBridgeWriteState (ccb2_reason)
     prog( (ccb2_o ccb2_p)
+        unless( ccBridgeDir return(nil))
         ccb2_o = errset(outfile(ccBridgePath("poller.state") "w"))
         unless( ccb2_o return(nil))
         ccb2_p = car(ccb2_o)
@@ -639,6 +698,7 @@ defun( ccBridgeRun ()
 /* Executes one pending bridge request if present. The done and internal-error states are written after busy is cleared. Inputs: none. Returns: t if attempted, nil otherwise */
 defun( ccBridgeExec ()
     prog( (ccb2_r ccb2_reason)
+        unless( ccBridgeEnsureDir() return(nil))
         ccBridgePosted = nil
         ccBridgePostedTicks = 0
         when( ccBridgeBusy return(nil))
@@ -677,6 +737,7 @@ defun( ccBridgeExec ()
 /* One poller tick: heartbeat, retry list, and a post when a request waits. File I/O and axlShellPost only. Inputs: none. Returns: t */
 defun( ccBridgePollBody ()
     prog( ()
+        unless( ccBridgeDir return(t))
         ccBridgeTick = plus(ccBridgeTick 1)
         when( zerop(mod(ccBridgeTick 15))
             ccBridgeSweepGraves()
@@ -724,9 +785,10 @@ defun( ccBridgePoll (window timerId elapsed)
     ccBridgePoll2(window timerId elapsed)
 )
 
-/* Starts timer based polling. Inputs: none. Returns: t */
+/* Starts timer based polling. Inputs: none. Returns: t, or nil without a usable IO directory */
 defun( ccBridgeWatch ()
     prog( ()
+        unless( ccBridgeEnsureDir() return(ccBridgeNoDir()))
         when( ccBridgeTimerId return(t))
         ccBridgeTimerId = axlUIWTimerAdd(nil 700 nil 'ccBridgePoll2)
         axlMsgPut("ccbridge: watch started (700 ms)")
@@ -748,7 +810,7 @@ defun( ccBridgeUnwatch ()
     )
 )
 
-ccBridgeEnsureDir()
+unless( ccBridgeEnsureDir() ccBridgeNoDir())
 
 axlCmdRegister("ccbridge" 'ccBridgeExec ?cmdType "general")
 axlCmdRegister("ccbridgex" 'ccBridgeExec ?cmdType "interactive")
@@ -758,12 +820,14 @@ axlCmdRegister("ccbridgereset" 'ccBridgeReset ?cmdType "general")
 
 axlMsgPut("ccbridge loaded (v2) - commands: ccbridge ccbridgex ccbridgewatch ccbridgeunwatch ccbridgereset")
 
-/*  Auto-start the poller at load time, gated per machine on a marker file.
+/*  Auto-start the poller at load time, gated per user and machine on a marker
+    file.
 
     ccbridge executes ANY SKILL file dropped into req.il, so the polling loop
     must not be armed on machines whose owner did not ask for it.  Opt in by
     creating an empty file named "enable" in ccBridgeDir.  Without the marker
-    nothing below runs: no sweep, no stale handling, no state file.
+    nothing below runs: no sweep, no stale handling, no state file.  Without
+    a directory there is no marker either: see ccBridgePath.
 
     A req.il present at load time is stale by construction and is never run.
     It is deleted; if it cannot be deleted it is quarantined by its mtime

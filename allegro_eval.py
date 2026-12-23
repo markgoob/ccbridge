@@ -1,7 +1,10 @@
 """Evaluate SKILL code inside a running Allegro PCB Editor / APD session.
 
 Transport, protocol v2 (see skill/ccbridge.il for the Allegro side and
-docs/bridge-v2.md for the whole protocol):
+docs/bridge-v2.md for the whole protocol). <iodir> is private to one user on
+one machine unless --iodir says otherwise: <USERPROFILE>/.ccbridge/<computer
+name>, built the same way by ccbridge.il. Whoever can write it can run SKILL in
+that user's Allegro.
     1. gate      req_check on the wrapped code, before any disk access
     2. lock      <iodir>/client.lock, so clients never interleave
     3. install   <iodir>/req-<pid>-<seq>.tmp, then os.replace onto req.il
@@ -65,7 +68,8 @@ import req_check
 POWERSHELL = bridge_io.POWERSHELL
 NO_WINDOW = bridge_io.NO_WINDOW
 
-IO_DIR = r"C:\SPB_Data\ccbridge"
+IO_DIR = bridge_io.default_iodir()   # "" when there is none; never join a name onto that
+OLD_IO_DIR = r"C:\SPB_Data\ccbridge"   # the default before 2026-12-23, for one diagnosis line
 SEQ_FILE = "seq.counter"
 REQ = "req.il"
 RESP = "resp.txt"
@@ -116,6 +120,13 @@ _COUNTER_RE = re.compile(r"^\d{1,12}$")
 
 SENTINEL = "ccBridgeReqError"
 SENTINEL_RESULT = "see OUTPUT section"
+
+NO_IO_DIR = (
+    "no IO directory: the default is <USERPROFILE>/.ccbridge/<computer name>, and "
+    "it needs USERPROFILE to be a path that starts with a drive letter. Correct the "
+    "environment and start this program again, or name a directory with --iodir "
+    "where the command has that option."
+)
 
 V1_STOP_WARNING = (
     "Allegro could not delete req.il after this request (held by: {holders}). "
@@ -243,6 +254,8 @@ def map_sentinel(parsed: dict) -> dict:
 def clear(iodir: str) -> list[str]:
     """Remove resp.txt, resp.done and req.il; return the names that stayed."""
     stuck = []
+    if not iodir:
+        return stuck
     for name in (RESP, DONE, REQ):
         try:
             os.remove(os.path.join(iodir, name))
@@ -273,10 +286,10 @@ def _v1_out_tmp(iodir: str, since: float | None) -> tuple[bool, bool]:
 
 def transport_state(iodir: str = IO_DIR, since: float | None = None) -> dict:
     """Disk facts about the channel (kept for allegro_status and old callers)."""
-    in_flight, stale = _v1_out_tmp(iodir, since)
+    in_flight, stale = _v1_out_tmp(iodir, since) if iodir else (False, False)
     return {
-        "req_pending": os.path.isfile(os.path.join(iodir, REQ)),
-        "enable_marker": os.path.isfile(os.path.join(iodir, ENABLE)),
+        "req_pending": bool(iodir) and os.path.isfile(os.path.join(iodir, REQ)),
+        "enable_marker": bool(iodir) and os.path.isfile(os.path.join(iodir, ENABLE)),
         "allegro_running": bool(running_allegro_dirs()),
         "in_flight": in_flight,
         "stale_out_tmp": stale,
@@ -558,6 +571,8 @@ def _fmt_s(x: float) -> str:
 
 def state_summary(iodir: str = IO_DIR) -> str:
     """One line on poller.state for allegro_status."""
+    if not iodir:
+        return "poller.state: none, there is no IO directory"
     state = bridge_io.read_state(os.path.join(iodir, STATE), STATE_BANNER)
     if not state:
         return "poller.state: absent (ccbridge.il v1, or v2 never armed)"
@@ -582,6 +597,32 @@ def v1_stop_line(iodir: str = IO_DIR) -> str | None:
     return "v1 stop note: " + _v1_stop_text(note)
 
 
+def _is_default(iodir: str) -> bool:
+    return bool(IO_DIR and iodir) and (os.path.normcase(os.path.abspath(iodir))
+                                       == os.path.normcase(os.path.abspath(IO_DIR)))
+
+
+def _old_poller_line(iodir: str, since: float | None) -> str | None:
+    """A line when something still polls the directory older versions used.
+
+    Any local account may be able to write that directory, so only the
+    modification time of its poller.state is looked at (lstat: no link is
+    followed, nothing is opened), and it is reported as unverified.
+    """
+    if since is None or os.environ.get(bridge_io.TEST_ENV) == "1" or not _is_default(iodir):
+        return None
+    path = os.path.join(OLD_IO_DIR, STATE)
+    try:
+        if os.lstat(path).st_mtime <= since:
+            return None
+    except OSError:
+        return None
+    return (f"{path} changed after this request was sent (unverified: only its time was "
+            "read). The ccbridge.il loaded in Allegro is probably an older version that "
+            f"still uses that directory instead of {iodir}: update ccbridge.il, then "
+            "restart Allegro.")
+
+
 def diagnose_timeout(iodir: str, seq: str, sent: bool, timeout: float,
                      since: float | None = None, trigger: str = "") -> str:
     """Explain a timeout from disk and poller.state facts only.
@@ -591,7 +632,12 @@ def diagnose_timeout(iodir: str, seq: str, sent: bool, timeout: float,
     branch sent a session hunting a healthy ccbridge.il on 2026-09-07 and again
     on 2026-09-18.)
     """
+    if not iodir:
+        return NO_IO_DIR
     lines: list[str] = []
+    old = _old_poller_line(iodir, since)
+    if old:
+        lines.append(old)
     remote = bridge_io.is_remote(iodir)
     start = None
     running = "allegro.exe could not be listed"
@@ -758,6 +804,28 @@ def _orphan_hint(found: list) -> str:
     return "The holder could not be identified (a kernel-mode scanner is not listed)."
 
 
+def _make_iodir(iodir: str) -> None:
+    """Create the IO directory; the default one never brings a profile folder with it.
+
+    A profile folder made here would inherit the permissions of its parent,
+    which on a drive root lets other accounts write. So the default directory
+    is made one level at a time below a profile that must already exist.
+    """
+    if not _is_default(iodir):
+        os.makedirs(iodir, exist_ok=True)
+        return
+    for path in (os.path.dirname(IO_DIR), IO_DIR):
+        try:
+            os.mkdir(path)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise BridgeError(
+                f"NOT SENT: the IO directory {IO_DIR} could not be created ({exc}). "
+                "The USERPROFILE folder must already exist and be writable. Nothing "
+                "was written.") from None
+
+
 def evaluate(code: str, *, iodir: str = IO_DIR, timeout: float = 30.0,
              command: str = CONSOLE_TRIGGER, send: bool = True,
              sendcmd: str | None = None, check: bool = True,
@@ -806,6 +874,9 @@ def evaluate(code: str, *, iodir: str = IO_DIR, timeout: float = 30.0,
         raise BridgeError(f"NOT SENT: timeout must be a finite number of seconds in "
                           f"(0, {TIMEOUT_MAX:g}], got {timeout!r}; nothing was written.")
 
+    if not iodir:
+        raise BridgeError(f"NOT SENT: {NO_IO_DIR} Nothing was written.")
+
     # Gate first, and only then touch the channel. The seq is a placeholder:
     # the checks are syntactic, so the verdict does not depend on it.
     if check:
@@ -820,7 +891,7 @@ def evaluate(code: str, *, iodir: str = IO_DIR, timeout: float = 30.0,
             )
 
     bridge_io.guard_path(iodir)
-    os.makedirs(iodir, exist_ok=True)
+    _make_iodir(iodir)
     wait = min(max(float(timeout), LOCK_WAIT_MIN), LOCK_WAIT_MAX)
     with contextlib.ExitStack() as stack:
         try:
@@ -961,7 +1032,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-check", action="store_true",
                     help="skip the req_check gate; a real hit wedges the bridge")
     ap.add_argument("--timeout", type=float, default=30.0)
-    ap.add_argument("--iodir", default=IO_DIR)
+    ap.add_argument("--iodir", default=IO_DIR,
+                    help="bridge IO directory; ccBridgeDir in ccbridge.il must name the "
+                         "same one (default: <USERPROFILE>/.ccbridge/<computer name>)")
     ap.add_argument("--sendcmd", help="explicit path to allegro_sendcmd.exe")
     ap.add_argument("--raw", action="store_true", help="print output section too")
     args = ap.parse_args(argv)

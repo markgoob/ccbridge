@@ -285,8 +285,8 @@ TOOLS = [
     {
         "name": "allegro_status",
         "description": (
-            "Report whether Allegro is running, which release, and whether the "
-            "ccbridge SKILL side is loaded and responding."
+            "Report whether Allegro is running, which release, which IO directory the "
+            "bridge uses, and whether the ccbridge SKILL side is loaded and responding."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -631,13 +631,17 @@ def tool_status(_args: dict) -> str:
                      "when Allegro ignores the message)")
     except BridgeError as exc:
         lines.append(f"sendcmd: {exc}")
-    enabled = os.path.isfile(os.path.join(iodir, allegro_eval.ENABLE))
-    marker = "present" if enabled else "absent"
-    lines.append(f"enable marker: {marker} -- configuration, not live state: it "
-                 "is read only when ccbridge.il loads, so a marker created since "
-                 "then has armed nothing, auto-arming can fail, and "
-                 "ccbridgeunwatch stops the timer without removing it. The live "
-                 "answer is in the bridge line below")
+    if iodir:
+        lines.append(f"IO directory: {iodir}")
+        enabled = os.path.isfile(os.path.join(iodir, allegro_eval.ENABLE))
+        marker = "present" if enabled else "absent"
+        lines.append(f"enable marker: {marker} in the IO directory -- configuration, "
+                     "not live state: it is read only when ccbridge.il loads, so a "
+                     "marker created since then has armed nothing, auto-arming can "
+                     "fail, and ccbridgeunwatch stops the timer without removing it. "
+                     "The live answer is in the bridge line below")
+    else:
+        lines.append(f"IO directory: none -- {allegro_eval.NO_IO_DIR}")
     lines.append(allegro_eval.state_summary(iodir))
     note = allegro_eval.v1_stop_line(iodir)
     if note:
