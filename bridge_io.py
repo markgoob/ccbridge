@@ -10,6 +10,7 @@ diagnose requests.
     remove_with_retry  delete with a short retry budget -> removed|absent|held
     holders            which processes hold a file (Restart Manager, read-only)
     read_state         parse poller.state strictly
+    read_owner         owner.lock: the owner's token and who holds the file
     running_allegro    pid / path / start time of every local allegro.exe
     load_client_state, save_client_state   client.state.json
     sweep_tmp          remove this protocol's stale client tmp files
@@ -54,9 +55,11 @@ import threading
 import time
 
 LOCK_NAME = "client.lock"
+OWNER_LOCK = "owner.lock"     # held open by the one Allegro that runs requests
 STATE_JSON = "client.state.json"
 LOCK_OFFSET = 0x100000        # the locked byte; the holder text lives at 0
 HOLDER_READ_CAP = 256
+OWNER_READ_CAP = 256
 STATE_READ_CAP = 8192
 STATE_JSON_CAP = 65536
 RETRY_STEP = 0.05
@@ -118,11 +121,13 @@ class WriteRefused(Exception):
 
 # --------------------------------------------------------- default IO directory
 
-_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+# A bare drive root does not count: a folder made there inherits write access
+# for other accounts. ccBridgeDefaultDir in ccbridge.il applies the same rule.
+_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]+[^\\/]")
 
 
 def _profile_root() -> str:
-    """<USERPROFILE>\\.ccbridge, or "" when USERPROFILE is not a drive-letter path."""
+    """<USERPROFILE>\\.ccbridge, or "" when USERPROFILE is not a folder on a drive."""
     profile = os.environ.get("USERPROFILE", "")
     if not _DRIVE_PATH_RE.match(profile):
         return ""
@@ -661,6 +666,24 @@ def read_state(path: str, banner: str) -> dict | None:
         if attempt == 0:
             time.sleep(0.1)
     return None
+
+
+def read_owner(iodir: str) -> dict | None:
+    """{token, holders} of owner.lock, or None when there is no such file.
+
+    The Allegro that owns the directory keeps the file open, so the holders
+    are the evidence; the token is only what the file says, "" unless it is
+    exactly <digits>-<digits>. The file is closed again at once: an Allegro
+    that is starting must be able to delete one left behind.
+    """
+    if not iodir:
+        return None
+    path = os.path.join(iodir, OWNER_LOCK)
+    guard_path(path)
+    if not os.path.lexists(path):
+        return None
+    text = (read_skill_text(path, OWNER_READ_CAP, "ascii") or "").removesuffix("\n")
+    return {"token": text if _TOKEN_RE.fullmatch(text) else "", "holders": holders(path)}
 
 
 # ------------------------------------------------------------ processes

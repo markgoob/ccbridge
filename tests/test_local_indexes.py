@@ -218,7 +218,7 @@ class ToolTable(SafeTestCase):
         self.assertEqual(set(tools["allegro_guide"]["properties"]), {"name"})
         self.assertEqual(tools["allegro_api"]["required"], ["pattern"])
         self.assertEqual(tools["allegro_lib"]["required"], ["pattern"])
-        self.assertEqual(set(tools["allegro_eval"]["properties"]), {"code", "timeout"})
+        self.assertEqual(set(tools["allegro_eval"]["properties"]), {"code", "timeout", "design"})
         self.assertEqual(set(mcp_server.HANDLERS), set(tools))
 
     def test_descriptions_name_no_bundled_manual(self):

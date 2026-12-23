@@ -1,4 +1,4 @@
-"""Live acceptance harness for ccbridge v2 (phases l1 and l2).
+"""Live acceptance harness for ccbridge v2 (phases l1, l2 and l3).
 
 NOT an offline test: unittest does not collect it, and it refuses to run
 unless every one of these holds:
@@ -8,6 +8,12 @@ unless every one of these holds:
   * exactly one allegro.exe is running, its pid is <n>, and no apd.exe runs;
   * a status probe answered by that session reports drawing <name>.
 
+Phase l3 is about two Allegro on one IO directory. It also needs --pid2 <m>,
+and instead of "exactly one" the running allegro.exe must be exactly the set
+the step expects, with owner.lock held by the one it expects (see PROCESSES).
+Both sessions, and the new one started for L17, have a drawing with the same
+file name <name> open (scratch copies in different folders will do).
+
 The gate is re-checked before every step. Every request this harness sends
 starts with a guard that raises "ccbridge live test: wrong drawing" unless
 lowerCase(axlGetDrawingName()) is <name>, so a request that reaches the wrong
@@ -16,7 +22,12 @@ request-file line N is guard-prefixed code line N-2.)
 
     phase l1, deployed ccbridge.il is v1:  python tests/live_v2.py --live --pid N --drawing X --phase l1
     phase l2, deployed ccbridge.il is v2:  python tests/live_v2.py --live --pid N --drawing X --phase l2
+    phase l3, --pid owns, --pid2 refused:  python tests/live_v2.py --live --pid N --pid2 M --drawing X --phase l3
     one step:                              ... --steps L4,L9
+
+L16 and L17 print what somebody has to do in the Allegro windows and wait for
+the effect; they start and close nothing themselves. Run l3 in order: L17
+starts from the state L16 leaves behind.
 
 Each step prints PASS or FAIL with its evidence. Steps that write into the IO
 directory (L3, L6, L7, L11, L13, L14, L-scope) create only request files and
@@ -87,16 +98,31 @@ def probe_drawing(iodir: str, send: bool) -> str:
     return strings[1] if len(strings) > 1 else ""
 
 
-def r0_gate(args) -> None:
+# Phase l3: which allegro.exe must be running when a step starts, and which of
+# them must own the IO directory.
+PROCESSES = {"L15": (("pid", "pid2"), "pid"), "L16": (("pid", "pid2"), "pid"),
+             "L17": (("pid2",), "pid2")}
+
+
+def owner_pids(iodir: str) -> list[int]:
+    return [pid for pid, _ in (bridge_io.read_owner(iodir) or {"holders": []})["holders"]]
+
+
+def r0_gate(args, step: str = "") -> None:
     """Raise Refused unless the gate above holds right now."""
     if os.environ.get(bridge_io.TEST_ENV) == "1":
         raise Refused("CCBRIDGE_TEST=1 is set; this harness talks to the live bridge")
     procs = bridge_io.running_allegro()
     if procs is None:
         raise Refused("could not list allegro.exe processes")
-    if len(procs) != 1 or procs[0]["pid"] != args.pid:
-        raise Refused(f"need exactly one allegro.exe with pid {args.pid}, found "
-                      f"{[p['pid'] for p in procs]}")
+    names, owner = PROCESSES.get(step, (("pid",), None))
+    wanted = sorted(getattr(args, n) for n in names)
+    found = sorted(p["pid"] for p in procs)
+    if found != wanted:
+        raise Refused(f"need exactly these allegro.exe: {wanted}, found {found}")
+    if owner and owner_pids(args.iodir) != [getattr(args, owner)]:
+        raise Refused(f"owner.lock must be held by pid {getattr(args, owner)} alone, "
+                      f"found {owner_pids(args.iodir)}")
     apd = count_processes("apd")
     if apd != 0:
         raise Refused(f"apd.exe must not run (count: {apd})")
@@ -502,6 +528,102 @@ class Live:
                            f"left behind (removed by the harness) {left}")
 
 
+    def step_Ldesign(self) -> bool:
+        """design: two spellings of the open design run, two other designs do not."""
+        full = probe_drawing(self.iodir, self.send)
+        name = drawing_base(full)
+        self.ev("ccbT_n = 0")
+        cases = [(name.swapcase(), True), (full.swapcase().replace("/", "\\"), True),
+                 ("not_" + name, False), ("C:/temp/ccbT_elsewhere/" + name, False)]
+        bad, expected = [], 0
+        for design, runs in cases:
+            msg = ""
+            try:
+                self.ev(COUNTER_CODE, design=design)
+            except ae.BridgeError as exc:
+                msg = str(exc)
+            expected += runs
+            count = self.ev("ccbT_n")["result"]
+            if count != str(expected) or (not runs and not (msg.startswith("NOT RUN:")
+                                                            and full in msg)):
+                bad.append(f"{design}: count {count}, expected {expected}, {msg[:200]!r}")
+        return self.report("L-design", not bad, f"open design {full}, problems {bad}")
+
+    # ------------------------------------------------- phase l3, two Allegro
+    def ask(self, text: str) -> None:
+        print(f"TO DO: {text}", flush=True)
+
+    def wait_owner(self, pred, seconds: float) -> list[int]:
+        """The pids holding owner.lock once pred(pids) is true, else the last ones."""
+        end = time.time() + seconds
+        while True:
+            pids = owner_pids(self.iodir)
+            if pred(pids) or time.time() >= end:
+                return pids
+            time.sleep(1)
+
+    @staticmethod
+    def running() -> set[int]:
+        return {p["pid"] for p in bridge_io.running_allegro() or []}
+
+    def step_L15(self) -> bool:
+        """20 requests: all in the owner, none in the second Allegro."""
+        self.ev("ccbT_n = 0")
+        token = bridge_io.read_owner(self.iodir)["token"]
+        results = [self.ev(COUNTER_CODE) for _ in range(20)]
+        # One counter that grows by one each time lives in one session only.
+        counts = [r["result"] for r in results]
+        sessions = {r["claim"].split("-")[0] for r in results}
+        pids = owner_pids(self.iodir)
+        ok = (counts == [str(n) for n in range(1, 21)] and sessions == {token.split("-")[0]}
+              and pids == [self.args.pid])
+        return self.report("L15", ok, f"counts {counts[0]}..{counts[-1]}, claim sessions "
+                           f"{sorted(sessions)}, owner token {token}, owner pid {pids}")
+
+    def step_L16(self) -> bool:
+        """The owner closes: nobody runs requests until ccbridgewatch in the other one."""
+        self.ask(f"close Allegro pid {self.args.pid} (the owner). Leave pid {self.args.pid2} alone.")
+        end = time.time() + 600
+        while self.args.pid in self.running():
+            if time.time() > end:
+                return self.report("L16", False, f"pid {self.args.pid} is still running")
+            time.sleep(2)
+        time.sleep(65)                # longer than the retry a refused load makes
+        msg = ""
+        try:
+            self.ping(timeout=5)
+        except ae.BridgeError as exc:
+            msg = str(exc)
+        self.ask(f"type ccbridgewatch in Allegro pid {self.args.pid2}.")
+        pids = self.wait_owner(lambda p: p == [self.args.pid2], 600)
+        ping = self.ping() if pids == [self.args.pid2] else {"status": "(no owner)"}
+        ok = msg.startswith("NOT RUN:") and ping["status"] == "ok"
+        return self.report("L16", ok, f"verdict without an owner "
+                           f"{msg.splitlines()[0] if msg else '(none)'!r}, owner after "
+                           f"ccbridgewatch {pids}, ping {ping['status']}")
+
+    def step_L17(self) -> bool:
+        """Quick restart: a new Allegro refused at load takes over by itself."""
+        old = self.args.pid2
+        self.ask(f"start a new Allegro (enable marker present) and close pid {old} within "
+                 "about 5 s after the new one has loaded ccbridge.il; later than that it "
+                 "sees the old one's heartbeat and stays unarmed. Do not type ccbridgewatch.")
+        both = False
+        end = time.time() + 600
+        while old in (now := self.running()) and time.time() < end:
+            both = both or len(now) > 1
+            time.sleep(0.5)
+        gone = time.time()
+        pids = self.wait_owner(lambda p: len(p) == 1 and p[0] != old, 60)
+        took = time.time() - gone
+        fresh = len(pids) == 1 and pids[0] != old
+        ping = self.ping() if fresh else {"status": "(no owner)"}
+        return self.report("L17", both and fresh and ping["status"] == "ok",
+                           f"both seen running {both}, owner {pids} {took:.0f}s after pid "
+                           f"{old} ended, ping {ping['status']}. The new session's console must "
+                           "show the 'another Allegro owns' line first; check it by eye")
+
+
 def _worker(iodir: str, guard: str, send: bool, n: int) -> list:
     out = []
     for _ in range(n):
@@ -518,12 +640,14 @@ STEPS = {
     "V1-A": "step_V1A", "L1": "step_L1", "L3": "step_L3", "L4": "step_L4",
     "L5": "step_L5", "L6": "step_L6", "L7": "step_L7", "L9": "step_L9",
     "L10": "step_L10", "L11": "step_L11", "L12": "step_L12", "L13": "step_L13",
-    "L14": "step_L14", "L-scope": "step_Lscope",
+    "L14": "step_L14", "L-scope": "step_Lscope", "L-design": "step_Ldesign",
+    "L15": "step_L15", "L16": "step_L16", "L17": "step_L17",
 }
 PHASES = {
     "l1": ["V1-A"],
     "l2": ["L1", "L3", "L4", "L5", "L6", "L7", "L9", "L10", "L11", "L12", "L13", "L14",
-           "L-scope"],
+           "L-scope", "L-design"],
+    "l3": ["L15", "L16", "L17"],
 }
 
 
@@ -531,6 +655,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="ccbridge v2 live acceptance (never offline)")
     ap.add_argument("--live", action="store_true", help="required: this talks to Allegro")
     ap.add_argument("--pid", type=int, help="required: pid of the one allegro.exe under test")
+    ap.add_argument("--pid2", type=int, help="phase l3: pid of the second allegro.exe, the one "
+                    "that does not own the IO directory")
     ap.add_argument("--drawing", help="required: drawing name the session must report")
     ap.add_argument("--phase", choices=sorted(PHASES), default="l2")
     ap.add_argument("--steps", help="comma list of steps instead of a phase: "
@@ -555,10 +681,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"REFUSED: unknown steps {unknown}", file=sys.stderr)
         return 2
 
+    if any(s in PROCESSES for s in steps) and (not args.pid2 or args.pid2 == args.pid):
+        print("REFUSED: phase l3 needs --pid2, the second allegro.exe", file=sys.stderr)
+        return 2
+
     live = Live(args)
     for step in steps:
         try:
-            r0_gate(args)
+            r0_gate(args, step)
         except (Refused, ae.BridgeError) as exc:
             print(f"REFUSED before {step}: {exc}", file=sys.stderr)
             break

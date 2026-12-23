@@ -16,6 +16,10 @@
 ;                        user on one machine. Whoever can write it can run
 ;                        SKILL in this session. The Python client builds the
 ;                        same path (bridge_io.default_iodir).
+; Owner               : when several Allegro load this file, exactly one owns
+;                        the directory: the one that holds owner.lock open.
+;                        Only the owner looks at req.il, sweeps, or writes
+;                        poller.state. See ccBridgeOwn.
 ;
 ; Why files and not ipc*: Allegro does have the ipc* SKILL family. An earlier
 ; version of this header said it did not; that was wrong (a live 23.1 session
@@ -26,8 +30,8 @@
 ; Registered Allegro commands:
 ;   ccbridge        general   mode - query / read, co-exists with other cmds
 ;   ccbridgex       interactive mode - database modification
-;   ccbridgewatch   start timer polling  (fallback if sendcmd cannot find window)
-;   ccbridgeunwatch stop timer polling (the only way polling ever stops)
+;   ccbridgewatch   own the IO directory and start timer polling
+;   ccbridgeunwatch stop timer polling and give the IO directory up
 ;   ccbridgereset   restore poport/errport and clear the busy flag
 ;
 ; Protocol, files and verdicts: docs/bridge-v2.md in the ccbridge
@@ -37,6 +41,39 @@
 ; Change log (newest first. [*] marks a deliberate design decision; without
 ; the recorded reason it would be "fixed" back.)
 ; -----------------------------------------------------------------------------
+;
+; 2026-12-23  One Allegro owns the IO directory; the others stay out of it
+;     Two Allegro with one IO directory both claimed requests: measured
+;     headless on 17.4, 20 requests were answered 5 by one and 15 by the other,
+;     so an edit could land in whichever board was open there.
+;     [*] The owner is whoever holds owner.lock open with infile. Another
+;       process can then neither delete nor rename the file (measured), and
+;       Windows closes the handle when the process ends, however it ends. A
+;       time stamp would need a guess about how long a busy Allegro may stay
+;       silent, and a wrong guess makes two owners.
+;     [*] The token in owner.lock comes from createDir, which only one process
+;       can win. The session id alone is not enough: two Allegro that load in
+;       the same second get the same session id (measured). The token is read
+;       back through the held port, because between renameFile and infile
+;       another session may have replaced the file.
+;     [*] A new owner discards the req.il it finds. It was sent while somebody
+;       else, or nobody, was the owner, so it may be meant for another board;
+;       its client times out and can send it again.
+;     [*] ccBridgeExec acquires only in a session that has no enable marker,
+;       was never refused and never ran ccbridgeunwatch (use through sendcmd
+;       alone). allegro_sendcmd picks a window by its title, so a refused
+;       session that could acquire this way would take over silently as soon
+;       as the owner closes, with another board open.
+;     [*] A session refused at load tries again for one minute, because on a
+;       restart the old process may still be ending. It stops as soon as
+;       poller.state changes: then the owner is alive, and taking over later
+;       has to be a decision (ccbridgewatch), not a matter of who waits.
+;     [*] ccbridgeunwatch inside a request releases only after that request is
+;       answered and its final state is written. Releasing at once would let
+;       another session start while this one is still running a request.
+;     A ccBridgeExec that finds itself without ownership returns nil and
+;     touches nothing. If request code closes the port, the next timer tick
+;     stops the poller.
 ;
 ; 2026-12-23  The IO directory moves from C:/SPB_Data/ccbridge into the user's
 ;             profile: <USERPROFILE>/.ccbridge/<COMPUTERNAME>
@@ -141,9 +178,9 @@
 ; -----------------------------------------------------------------------------
 ;=============================================================================
 
-/* The IO directory: <USERPROFILE>/.ccbridge/<COMPUTERNAME>. USERPROFILE must start with a drive letter, a colon and a slash of either kind. Inputs: none. Returns: path string, or nil when either variable is unusable */
+/* The IO directory: <USERPROFILE>/.ccbridge/<COMPUTERNAME>. USERPROFILE must be a folder on a drive: letter, colon, slash of either kind, and a name. A bare drive root is refused, because a folder made there inherits write access for other accounts. Inputs: none. Returns: path string, or nil when either variable is unusable */
 defun( ccBridgeDefaultDir ()
-    prog( (ccb2_home ccb2_host)
+    prog( (ccb2_home ccb2_host ccb2_i)
         ccb2_home = getShellEnvVar("USERPROFILE")
         ccb2_host = getShellEnvVar("COMPUTERNAME")
         unless( and( stringp(ccb2_home) stringp(ccb2_host)) return(nil))
@@ -151,6 +188,9 @@ defun( ccBridgeDefaultDir ()
         unless( index("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" substring(ccb2_home 1 1)) return(nil))
         unless( equal(substring(ccb2_home 2 1) ":") return(nil))
         unless( member(substring(ccb2_home 3 1) '("/" "\\")) return(nil))
+        ccb2_i = 4
+        while( member(substring(ccb2_home ccb2_i 1) '("/" "\\")) ccb2_i = plus(ccb2_i 1))
+        when( greaterp(ccb2_i strlen(ccb2_home)) return(nil))
         return(strcat(ccb2_home "/.ccbridge/" ccb2_host))
     )
 )
@@ -182,6 +222,13 @@ unless( boundp('ccBridgeCapture) ccBridgeCapture = "yes")
 unless( boundp('ccBridgeLastClaim) ccBridgeLastClaim = "")
 unless( boundp('ccBridgeLastSeq) ccBridgeLastSeq = "")
 unless( boundp('ccBridgeLastErr) ccBridgeLastErr = "")
+unless( boundp('ccBridgeOwnPort) ccBridgeOwnPort = nil)
+unless( boundp('ccBridgeOwnToken) ccBridgeOwnToken = "")
+unless( boundp('ccBridgeMayAcquire) ccBridgeMayAcquire = t)
+unless( boundp('ccBridgeReleasePending) ccBridgeReleasePending = nil)
+unless( boundp('ccBridgeRetryId) ccBridgeRetryId = nil)
+unless( boundp('ccBridgeRetryCount) ccBridgeRetryCount = 0)
+unless( boundp('ccBridgeRetryBase) ccBridgeRetryBase = nil)
 
 ; Session id: seconds since the epoch at first load, digits only. It names the
 ; claimed files and lets a client tell this session's poller.state from an
@@ -224,9 +271,101 @@ defun( ccBridgeNoDir ()
         if( ccBridgeDir then
             axlMsgPut("ccbridge: the IO directory %s does not exist and could not be created; the bridge stays off" ccBridgeDir)
         else
-            axlMsgPut("ccbridge: no IO directory: USERPROFILE must be a drive-letter path and COMPUTERNAME must not be empty; the bridge stays off")
+            axlMsgPut("ccbridge: no IO directory: USERPROFILE must be a folder on a drive and COMPUTERNAME must not be empty; the bridge stays off")
         )
         return(nil)
+    )
+)
+
+/* True while this session holds owner.lock open. Timer-safe. Inputs: none. Returns: t or nil */
+defun( ccBridgeOwns ()
+    prog( ()
+        unless( ccBridgeOwnPort return(nil))
+        return(if( car(errset(openportp(ccBridgeOwnPort))) t nil))
+    )
+)
+
+/* Reserves a token <session>-<n> no other process can get: createDir returns t for one caller only. Inputs: none. Returns: token string, or nil */
+defun( ccBridgeReserve ()
+    prog( (ccb2_tok ccb2_i)
+        ccb2_i = 1
+        while( lessp(ccb2_i 1000)
+            ccb2_tok = sprintf(nil "%s-%d" ccBridgeSession ccb2_i)
+            when( car(errset(createDir(ccBridgePath(strcat("own-" ccb2_tok))))) return(ccb2_tok))
+            ccb2_i = plus(ccb2_i 1)
+        )
+        return(nil)
+    )
+)
+
+/* True if line is tok and nothing but a line end follows. Inputs: line, tok (strings). Returns: t or nil */
+defun( ccBridgeTokenLine (ccb2_line ccb2_tok)
+    prog( (ccb2_n)
+        unless( stringp(ccb2_line) return(nil))
+        ccb2_n = strlen(ccb2_tok)
+        unless( greaterp(strlen(ccb2_line) ccb2_n) return(nil))
+        unless( equal(substring(ccb2_line 1 ccb2_n) ccb2_tok) return(nil))
+        return(not( index("0123456789" substring(ccb2_line plus(ccb2_n 1) 1))))
+    )
+)
+
+/* The steps of ccBridgeOwn that need the reserved token. Inputs: tok. Returns: t if owner.lock is ours and held open, nil otherwise */
+defun( ccBridgeOwnAs (ccb2_tok)
+    prog( (ccb2_lock ccb2_tmp ccb2_o ccb2_p ccb2_r ccb2_line)
+        ccb2_lock = ccBridgePath("owner.lock")
+        ccb2_tmp = ccBridgePath(strcat("owner-" ccb2_tok ".tmp"))
+        ; The file outlives its owner, but cannot be deleted while one lives.
+        when( isFile(ccb2_lock) errset(deleteFile(ccb2_lock)))
+        when( isFile(ccb2_lock) return(nil))
+        ccb2_o = errset(outfile(ccb2_tmp "w"))
+        unless( ccb2_o return(nil))
+        ccb2_p = car(ccb2_o)
+        unless( ccb2_p return(nil))
+        ccb2_r = errset(fprintf(ccb2_p "%s\n" ccb2_tok))
+        errset(close(ccb2_p))
+        unless( ccb2_r return(nil))
+        ; Fails when somebody else put owner.lock there first.
+        ccb2_r = errset(renameFile(ccb2_tmp ccb2_lock))
+        unless( and( ccb2_r car(ccb2_r)) return(nil))
+        ccb2_o = errset(infile(ccb2_lock))
+        unless( ccb2_o return(nil))
+        ccb2_p = car(ccb2_o)
+        unless( ccb2_p return(nil))
+        ; Another session may have replaced the file before it was open here.
+        errset(gets(ccb2_line ccb2_p))
+        unless( ccBridgeTokenLine(ccb2_line ccb2_tok)
+            errset(close(ccb2_p))
+            return(nil)
+        )
+        ccBridgeOwnPort = ccb2_p
+        ccBridgeOwnToken = ccb2_tok
+        return(t)
+    )
+)
+
+/* Makes this session the owner of the IO directory, unless another living one is. Any error counts as not owned. Inputs: none. Returns: t if this session owns it, nil otherwise */
+defun( ccBridgeOwn ()
+    prog( (ccb2_tok ccb2_ok)
+        when( ccBridgeOwns() return(t))
+        ccBridgeOwnPort = nil
+        ccb2_tok = ccBridgeReserve()
+        unless( ccb2_tok return(nil))
+        ccb2_ok = car(errset(ccBridgeOwnAs(ccb2_tok)))
+        errset(deleteFile(ccBridgePath(strcat("owner-" ccb2_tok ".tmp"))))
+        errset(deleteDir(ccBridgePath(strcat("own-" ccb2_tok))))
+        return(ccb2_ok)
+    )
+)
+
+/* Gives the ownership up. Inputs: none. Returns: t, or nil when there was none */
+defun( ccBridgeRelease ()
+    prog( ()
+        unless( ccBridgeOwns() return(nil))
+        errset(close(ccBridgeOwnPort))
+        ccBridgeOwnPort = nil
+        ccBridgeOwnToken = ""
+        errset(deleteFile(ccBridgePath("owner.lock")))
+        return(t)
     )
 )
 
@@ -444,10 +583,11 @@ defun( ccBridgeStateLines (ccb2_p ccb2_reason)
     )
 )
 
-/* Rewrites poller.state; the file mtime is the heartbeat. Inputs: reason (string). Returns: t, or nil if it could not be written */
+/* Rewrites poller.state; the file mtime is the heartbeat. Only the owner writes it. Inputs: reason (string). Returns: t, or nil if it could not be written */
 defun( ccBridgeWriteState (ccb2_reason)
     prog( (ccb2_o ccb2_p)
         unless( ccBridgeDir return(nil))
+        unless( ccBridgeOwns() return(nil))
         ccb2_o = errset(outfile(ccBridgePath("poller.state") "w"))
         unless( ccb2_o return(nil))
         ccb2_p = car(ccb2_o)
@@ -614,6 +754,27 @@ defun( ccBridgeStartupSweep ()
     )
 )
 
+/* What a new owner does first: sweeps claimed files, and discards the req.il that is already there. It was not sent to this session and is never run; when it cannot be deleted it is quarantined by its mtime (or, when even that is unreadable, until a delete succeeds). Inputs: none. Returns: t, or nil when this session is not the owner */
+defun( ccBridgeTakeover ()
+    prog( (ccb2_req)
+        unless( ccBridgeOwns() return(nil))
+        ccBridgeStaleTime = nil
+        ccBridgeStartupSweep()
+        ccb2_req = ccBridgePath("req.il")
+        when( isFile(ccb2_req)
+            axlMsgPut("ccbridge: discarding a req.il that was not sent to this session")
+            errset(deleteFile(ccb2_req))
+            when( isFile(ccb2_req)
+                ccBridgeStaleTime = car(errset(fileTimeModified(ccb2_req)))
+                unless( ccBridgeStaleTime ccBridgeStaleTime = 'ccBridgeStaleAny)
+                axlMsgPut("ccbridge: that req.il is locked; it will be discarded, never run, once it can be deleted")
+                errset(ccBridgeWriteState("stale-pending"))
+            )
+        )
+        return(t)
+    )
+)
+
 /* Reads the seq from line 1 of a claimed request, textually. Inputs: run (path). Returns: seq, "invalid", or nil when line 1 is not a seq line */
 defun( ccBridgeReadSeq (ccb2_file)
     prog( (ccb2_o ccb2_p ccb2_r ccb2_line ccb2_parts)
@@ -695,13 +856,21 @@ defun( ccBridgeRun ()
     )
 )
 
-/* Executes one pending bridge request if present. The done and internal-error states are written after busy is cleared. Inputs: none. Returns: t if attempted, nil otherwise */
+/* Executes one pending bridge request if present and if this session owns the IO directory. A session without the enable marker may become the owner here (see the change log). The done and internal-error states are written after busy is cleared. Inputs: none. Returns: t if attempted, nil otherwise */
 defun( ccBridgeExec ()
     prog( (ccb2_r ccb2_reason)
         unless( ccBridgeEnsureDir() return(nil))
         ccBridgePosted = nil
         ccBridgePostedTicks = 0
         when( ccBridgeBusy return(nil))
+        unless( ccBridgeOwns()
+            unless( ccBridgeMayAcquire return(nil))
+            unless( isFile(ccBridgePath("req.il")) return(nil))
+            unless( ccBridgeOwn()
+                ccBridgeRefused()
+                return(nil)
+            )
+        )
         unless( isFile(ccBridgePath("req.il")) return(nil))
         when( ccBridgeIsStale() return(nil))
         ccBridgeBusy = t
@@ -730,6 +899,7 @@ defun( ccBridgeExec ()
         )
         ccBridgeBusy = nil
         when( ccb2_reason errset(ccBridgeWriteState(ccb2_reason)))
+        when( ccBridgeReleasePending ccBridgeFinishRelease())
         return(t)
     )
 )
@@ -738,6 +908,12 @@ defun( ccBridgeExec ()
 defun( ccBridgePollBody ()
     prog( ()
         unless( ccBridgeDir return(t))
+        ; Only request code that closed the port gets here.
+        unless( ccBridgeOwns()
+            ccBridgeStopTimer()
+            axlMsgPut("ccbridge: this Allegro no longer owns the IO directory; polling stopped, type ccbridgewatch to start it again")
+            return(t)
+        )
         ccBridgeTick = plus(ccBridgeTick 1)
         when( zerop(mod(ccBridgeTick 15))
             ccBridgeSweepGraves()
@@ -785,27 +961,137 @@ defun( ccBridgePoll (window timerId elapsed)
     ccBridgePoll2(window timerId elapsed)
 )
 
-/* Starts timer based polling. Inputs: none. Returns: t, or nil without a usable IO directory */
+/* Removes the poll timer. Timer-safe. Inputs: none. Returns: t */
+defun( ccBridgeStopTimer ()
+    prog( ()
+        when( ccBridgeTimerId
+            errset(axlUIWTimerRemove(ccBridgeTimerId))
+            ccBridgeTimerId = nil
+        )
+        return(t)
+    )
+)
+
+/* Modification time of poller.state, the owner's heartbeat. Timer-safe. Inputs: none. Returns: time, or nil when there is no such file */
+defun( ccBridgeStateTime ()
+    car(errset(fileTimeModified(ccBridgePath("poller.state"))))
+)
+
+/* Cancels the retry after a refused load. Timer-safe. Inputs: none. Returns: t */
+defun( ccBridgeRetryStop ()
+    prog( ()
+        when( ccBridgeRetryId
+            errset(axlUIWTimerRemove(ccBridgeRetryId))
+            ccBridgeRetryId = nil
+        )
+        return(t)
+    )
+)
+
+/* One retry tick, file I/O and axlShellPost only. Gives up when the owner's heartbeat moves or after 20 ticks; posts ccbridgewatch once owner.lock is gone or can be deleted. Inputs: none. Returns: t */
+defun( ccBridgeRetryBody ()
+    prog( (ccb2_lock)
+        ccBridgeRetryCount = plus(ccBridgeRetryCount 1)
+        unless( equal(ccBridgeStateTime() ccBridgeRetryBase)
+            ccBridgeRetryStop()
+            axlMsgPut("ccbridge: the other Allegro is running and keeps the IO directory; this one stays unarmed")
+            return(t)
+        )
+        ccb2_lock = ccBridgePath("owner.lock")
+        when( isFile(ccb2_lock) errset(deleteFile(ccb2_lock)))
+        unless( isFile(ccb2_lock)
+            ccBridgeRetryStop()
+            axlShellPost("ccbridgewatch")
+            return(t)
+        )
+        unless( lessp(ccBridgeRetryCount 20)
+            ccBridgeRetryStop()
+            axlMsgPut("ccbridge: the IO directory still has an owner; type ccbridgewatch here once the other Allegro is closed")
+        )
+        return(t)
+    )
+)
+
+/* Retry timer callback. A timer that is not ccBridgeRetryId removes itself. Inputs: window, timerId, elapsed. Returns: t */
+defun( ccBridgeRetryTick (ccb2_window ccb2_timerId ccb2_elapsed)
+    prog( ()
+        unless( eq(ccb2_timerId ccBridgeRetryId)
+            errset(axlUIWTimerRemove(ccb2_timerId))
+            return(t)
+        )
+        errset(ccBridgeRetryBody())
+        return(t)
+    )
+)
+
+/* After a refused load: tries again every 3 s for a minute, for a restart while the old Allegro is still closing. Inputs: none. Returns: t */
+defun( ccBridgeRetryStart ()
+    prog( ()
+        ccBridgeRetryStop()
+        ccBridgeRetryCount = 0
+        ccBridgeRetryBase = ccBridgeStateTime()
+        ccBridgeRetryId = car(errset(axlUIWTimerAdd(nil 3000 nil 'ccBridgeRetryTick)))
+        return(t)
+    )
+)
+
+/* Leaves this session unarmed after ccBridgeOwn failed, with one console line. ccBridgeExec never acquires after this. Inputs: none. Returns: nil */
+defun( ccBridgeRefused ()
+    prog( ()
+        ccBridgeStopTimer()
+        ccBridgeMayAcquire = nil
+        if( isFile(ccBridgePath("owner.lock")) then
+            axlMsgPut("ccbridge: another Allegro owns the IO directory, this one is not armed; see allegro_status. To switch, type ccbridgeunwatch there and ccbridgewatch here")
+        else
+            axlMsgPut("ccbridge: could not take the IO directory %s, this Allegro is not armed; type ccbridgewatch to try again" ccBridgeDir)
+        )
+        return(nil)
+    )
+)
+
+/* Takes the IO directory if this session does not own it yet, and starts timer based polling. A user typing ccbridgewatch always gets a fresh try. Inputs: none. Returns: t, or nil without a usable IO directory or when another Allegro owns it */
 defun( ccBridgeWatch ()
     prog( ()
         unless( ccBridgeEnsureDir() return(ccBridgeNoDir()))
-        when( ccBridgeTimerId return(t))
-        ccBridgeTimerId = axlUIWTimerAdd(nil 700 nil 'ccBridgePoll2)
+        ccBridgeReleasePending = nil
+        when( and( ccBridgeTimerId ccBridgeOwns()) return(t))
+        ; Owned but not armed (acquired by ccBridgeExec, or ccbridgeunwatch not
+        ; finished yet): a waiting req.il is meant for this session, keep it.
+        unless( ccBridgeOwns()
+            unless( ccBridgeOwn() return(ccBridgeRefused()))
+            axlMsgPut("ccbridge: this Allegro now owns the IO directory")
+            ccBridgeTakeover()
+        )
+        ccBridgeRetryStop()
+        unless( ccBridgeTimerId ccBridgeTimerId = axlUIWTimerAdd(nil 700 nil 'ccBridgePoll2))
         axlMsgPut("ccbridge: watch started (700 ms)")
         errset(ccBridgeWriteState("armed"))
         return(t)
     )
 )
 
-/* Stops timer based polling. Only the ccbridgeunwatch command calls this. Inputs: none. Returns: t */
+/* Last step of ccbridgeunwatch: the stopped state, then the release. Inputs: none. Returns: t */
+defun( ccBridgeFinishRelease ()
+    prog( ()
+        ccBridgeReleasePending = nil
+        errset(ccBridgeWriteState("stopped"))
+        ccBridgeRelease()
+        return(t)
+    )
+)
+
+/* Stops timer based polling and gives the IO directory up; inside a request, only once that request is answered. Only the ccbridgeunwatch command calls this. Inputs: none. Returns: t */
 defun( ccBridgeUnwatch ()
     prog( ()
-        when( ccBridgeTimerId
-            axlUIWTimerRemove(ccBridgeTimerId)
-            ccBridgeTimerId = nil
-        )
+        ccBridgeRetryStop()
+        ccBridgeStopTimer()
+        ccBridgeMayAcquire = nil
         axlMsgPut("ccbridge: watch stopped")
-        errset(ccBridgeWriteState("stopped"))
+        if( ccBridgeBusy then
+            ccBridgeReleasePending = ccBridgeOwns()
+        else
+            ccBridgeFinishRelease()
+        )
         return(t)
     )
 )
@@ -826,29 +1112,26 @@ axlMsgPut("ccbridge loaded (v2) - commands: ccbridge ccbridgex ccbridgewatch ccb
     ccbridge executes ANY SKILL file dropped into req.il, so the polling loop
     must not be armed on machines whose owner did not ask for it.  Opt in by
     creating an empty file named "enable" in ccBridgeDir.  Without the marker
-    nothing below runs: no sweep, no stale handling, no state file.  Without
-    a directory there is no marker either: see ccBridgePath.
+    nothing below runs: no ownership, no sweep, no stale handling, no state
+    file.
 
-    A req.il present at load time is stale by construction and is never run.
-    It is deleted; if it cannot be deleted it is quarantined by its mtime
-    (or, when even that is unreadable, until a delete succeeds) and the
-    poller arms anyway, because an unarmed poller cannot recover by itself. */
-when( isFile(ccBridgePath("enable"))
-    ccBridgeStartupSweep()
-    when( isFile(ccBridgePath("req.il"))
-        axlMsgPut("ccbridge: discarding stale req.il from a previous session")
-        errset(deleteFile(ccBridgePath("req.il")))
-        when( isFile(ccBridgePath("req.il"))
-            ccBridgeStaleTime = car(errset(fileTimeModified(ccBridgePath("req.il"))))
-            unless( ccBridgeStaleTime ccBridgeStaleTime = 'ccBridgeStaleAny)
-            axlMsgPut("ccbridge: stale req.il is locked; it will be discarded, never run, once it can be deleted")
-            errset(ccBridgeWriteState("stale-pending"))
+    With it, only the session that gets the ownership sweeps, discards and
+    arms.  A req.il present at load time is stale by construction and is never
+    run (see ccBridgeTakeover); the poller arms even when that file cannot be
+    deleted, because an unarmed poller cannot recover by itself.  Reloading
+    this file in the owner does the same again and keeps its timer. */
+when( and( ccBridgeDir isFile(ccBridgePath("enable")))
+    ccBridgeMayAcquire = nil
+    if( ccBridgeOwn() then
+        ccBridgeTakeover()
+        if( and( errset(ccBridgeWatch()) ccBridgeTimerId) then
+            axlMsgPut("ccbridge: auto-watch armed (enable marker present)")
+        else
+            axlMsgPut("ccbridge: auto-watch FAILED; run ccbridgewatch manually")
         )
-    )
-    if( and( errset(ccBridgeWatch()) ccBridgeTimerId) then
-        axlMsgPut("ccbridge: auto-watch armed (enable marker present)")
     else
-        axlMsgPut("ccbridge: auto-watch FAILED; run ccbridgewatch manually")
+        ccBridgeRefused()
+        ccBridgeRetryStart()
     )
 )
 t
