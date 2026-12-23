@@ -82,7 +82,7 @@ Get-ChildItem -Force $io  # 應該沒有不是你放的檔案
 
 ⚠ **標記存在不等於輪詢器正在跑。** 它只在 `ccbridge.il` 載入的那一刻被讀取，所以：載入之後才建的標記什麼都沒武裝、auto-arm 可能失敗（`errset` 那條路）、`ccbridgeunwatch` 會停掉 timer 但不會刪標記、另一個 Allegro 已經是擁有者時也不會武裝。要知道**當下**的真實狀態就跑 `allegro_status` —— 它的 `bridge:` 那行直接從 live session 取 `ccBridgeTimerId`，回 `poller armed` / `poller NOT armed` / `ccbridge.il not loaded`。
 
-⚠ **`enable` 不要放進任何會自動同步到其他機器的目錄**。武裝過的輪詢器會執行任何丟進 `req.il` 的 SKILL，換句話說**能寫入 IO 目錄就等於能在 live session 裡執行程式碼**。它刻意設計成每台各自決定的本機檔案，也刻意放在 IO 目錄而不是 `pcbenv`：不要放在會同步或複製到其他機器的目錄。IO 目錄的預設位置在使用者資料夾底下，繼承那裡的權限；路徑裡有電腦名，漫遊的使用者資料夾才不會把 `enable` 帶到另一台去武裝。`USERPROFILE` 沒設或不是絕對路徑時，`ccbridge.il` 不武裝也不執行，Python 端回 `NOT SENT`。
+⚠ **`enable` 不要放進任何會自動同步到其他機器的目錄**。武裝過的輪詢器會執行任何丟進 `req.il` 的 SKILL，換句話說**能寫入 IO 目錄就等於能在 live session 裡執行程式碼**。它刻意設計成每台各自決定的本機檔案，也刻意放在 IO 目錄而不是 `pcbenv`：不要放在會同步或複製到其他機器的目錄。IO 目錄的預設位置在使用者資料夾底下，繼承那裡的權限；路徑裡有電腦名，漫遊的使用者資料夾才不會把 `enable` 帶到另一台去武裝。`USERPROFILE` 沒設、不是帶磁碟機代號的路徑、是磁碟根目錄，或指向不存在的資料夾時，`ccbridge.il` 不武裝也不執行，Python 端回 `NOT SENT`，兩邊都不會替你建立使用者資料夾。
 
 ## 同時開兩個 Allegro
 

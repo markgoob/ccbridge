@@ -127,7 +127,11 @@ _DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]+[^\\/]")
 
 
 def _profile_root() -> str:
-    """<USERPROFILE>\\.ccbridge, or "" when USERPROFILE is not a folder on a drive."""
+    """<USERPROFILE>\\.ccbridge, or "" when USERPROFILE does not name a folder on a drive.
+
+    Judged from the variable alone, whether or not the folder exists: the test
+    guard below must cover the live directory either way.
+    """
     profile = os.environ.get("USERPROFILE", "")
     if not _DRIVE_PATH_RE.match(profile):
         return ""
@@ -153,13 +157,18 @@ def _computer_name() -> str:
 def default_iodir() -> str:
     """<USERPROFILE>/.ccbridge/<computer name>, the same path ccbridge.il builds.
 
-    "" when either part is unusable. Callers must treat "" as "no directory":
-    joined with a file name it would mean the current directory. The computer
-    name keeps a roaming profile from carrying one machine's enable marker to
-    another.
+    "" when either part is unusable: USERPROFILE must name a folder that exists,
+    and not a drive root. Callers must treat "" as "no directory": joined with
+    a file name it would mean the current directory. The computer name keeps a
+    roaming profile from carrying one machine's enable marker to another.
+
+    Ask before anything starts powershell.exe, which creates a missing profile
+    folder by itself; allegro_eval asks once, at import.
     """
     root, name = _profile_root(), _computer_name()
-    return os.path.join(root, name) if root and name else ""
+    if not root or not name or not os.path.isdir(os.path.dirname(root)):
+        return ""
+    return os.path.join(root, name)
 
 
 # --------------------------------------------------------------------- guard

@@ -2742,9 +2742,18 @@ class DefaultIoDir(FakeCase):
         for bad in BAD_PROFILES:
             self.patch_env(USERPROFILE=bad)
             self.assertEqual(bridge_io.default_iodir(), "", repr(bad))
-        for good in (r"C:\work a", "C:/work a", "C:\\work a\\"):
+            self.assertEqual(bridge_io._profile_root(), "", repr(bad))
+        profile = os.path.join(self.make_iodir(), "work a")
+        self.patch_env(USERPROFILE=profile)
+        self.assertEqual(bridge_io.default_iodir(), "", "the folder does not exist")
+        open(profile, "w").close()
+        self.assertEqual(bridge_io.default_iodir(), "", "a file is not a profile")
+        os.remove(profile)
+        os.mkdir(profile)
+        for good in (profile, profile.replace("\\", "/"), profile + "\\"):
             self.patch_env(USERPROFILE=good)
-            self.assertEqual(os.path.dirname(bridge_io.default_iodir()), r"C:\work a\.ccbridge")
+            self.assertEqual(os.path.dirname(bridge_io.default_iodir()),
+                             os.path.join(profile, ".ccbridge"))
         with mock.patch.object(bridge_io, "_computer_name", lambda: ""):
             self.assertEqual(bridge_io.default_iodir(), "")
 
@@ -2782,13 +2791,46 @@ class DefaultIoDir(FakeCase):
     def test_missing_profile_folder_is_not_sent_and_not_created(self):
         cwd = self.empty_cwd()
         profile = os.path.join(self.make_iodir(), "no_such_user")
-        self.patch_env(USERPROFILE=profile)
-        with mock.patch.object(allegro_eval, "IO_DIR", bridge_io.default_iodir()):
+        # The folder was there at import and is gone now.
+        with mock.patch.object(allegro_eval, "IO_DIR", os.path.join(profile, ".ccbridge", "X")):
             for spelling in (allegro_eval.IO_DIR, allegro_eval.IO_DIR.replace("\\", "/"),
                              allegro_eval.IO_DIR.upper() + "\\"):
                 self.assertIn("no_such_user", self.not_sent(iodir=spelling))
         self.assertFalse(os.path.exists(profile), "the bridge must never create a profile folder")
         self.assertEqual(os.listdir(cwd), [])
+
+    def test_profile_folder_made_by_powershell_later_is_not_used(self):
+        # powershell.exe creates a missing profile folder by itself, and
+        # allegro_status and find_sendcmd start it. The guard is off in the
+        # child, or it would hide the bug; nothing there can start a program,
+        # and every path is under the temp directory.
+        profile = os.path.join(self.make_iodir(), "no_such_user")
+        code = (
+            "import os, sys\n"
+            f"sys.path[:0] = [{ROOT!r}, {os.path.join(ROOT, 'tests')!r}]\n"
+            "import mcp_server as ms, allegro_eval as ae, bridge_io as bio, _safety\n"
+            "ae.subprocess = bio.subprocess = _safety.NoSubprocess()\n"
+            "ae._trigger = lambda *a: ''\n"
+            "ae._wait_response = lambda *a: None\n"
+            "ae.WITHDRAW_LINGER = 0\n"
+            "ms.find_sendcmd = lambda: 'fake.exe'\n"
+            "def powershell():\n"
+            "    os.makedirs(os.path.join(os.environ['USERPROFILE'], 'made_by_ps'), exist_ok=True)\n"
+            "    return []\n"
+            "bio.running_allegro = powershell\n"
+            "print(os.path.join(os.environ['USERPROFILE'], '.ccbridge') in bio.LIVE_ROOTS)\n"
+            "print(ms.tool_status({}))\n"
+            "try: print(ms.tool_eval({'code': 't'}))\n"
+            "except ae.BridgeError as exc: print('EVAL', exc)\n")
+        env = dict(os.environ, USERPROFILE=profile, CCBRIDGE_TEST="0",
+                   PYTHONDONTWRITEBYTECODE="1")
+        out = subprocess.run([sys.executable, "-c", code], cwd=self.make_iodir(), env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        self.assertEqual(os.listdir(profile), ["made_by_ps"], out.stdout + out.stderr)
+        self.assertTrue(out.stdout.startswith("True\n"), "the guard still covers the profile")
+        self.assertIn("IO directory: none -- no IO directory", out.stdout)
+        self.assertIn("bridge: NOT responding -- NOT SENT:", out.stdout)
+        self.assertIn("EVAL NOT SENT:", out.stdout)
 
     def test_default_directory_is_created_inside_an_existing_profile(self):
         self.short_linger()

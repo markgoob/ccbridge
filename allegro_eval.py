@@ -69,7 +69,9 @@ import req_check
 POWERSHELL = bridge_io.POWERSHELL
 NO_WINDOW = bridge_io.NO_WINDOW
 
-IO_DIR = bridge_io.default_iodir()   # "" when there is none; never join a name onto that
+# "" when there is none; never join a name onto that. Decided here, once: later on
+# powershell.exe may have created a profile folder that was missing.
+IO_DIR = bridge_io.default_iodir()
 OLD_IO_DIR = r"C:\SPB_Data\ccbridge"   # the default before 2026-12-23, for one diagnosis line
 SEQ_FILE = "seq.counter"
 REQ = "req.il"
@@ -124,8 +126,9 @@ SENTINEL_RESULT = "see OUTPUT section"
 
 NO_IO_DIR = (
     "no IO directory: the default is <USERPROFILE>/.ccbridge/<computer name>, and "
-    "it needs USERPROFILE to be a path that starts with a drive letter. Correct the "
-    "environment and start this program again, or name a directory with --iodir "
+    "USERPROFILE must name a folder that already exists when this program starts, on a "
+    "drive letter and not the drive root itself. Correct the environment and start this "
+    "program again, or name a directory with --iodir "
     "where the command has that option."
 )
 
@@ -895,6 +898,8 @@ def _make_iodir(iodir: str) -> None:
     A profile folder made here would inherit the permissions of its parent,
     which on a drive root lets other accounts write. So the default directory
     is made one level at a time below a profile that must already exist.
+    default_iodir() refused a missing profile at import; this covers one that
+    disappeared since.
     """
     if not _is_default(iodir):
         os.makedirs(iodir, exist_ok=True)
