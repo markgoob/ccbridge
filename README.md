@@ -14,7 +14,7 @@ Claude Code 透過 MCP 呼叫 `allegro_eval`，SKILL 就在你開著的那個 Al
 圖上的四步，對應到程式是這樣：
 
 1. client 把 SKILL 包成請求，先過 [`req_check`](docs/req-check.md) 檢查，再原子寫入 `req.il`。
-2. Allegro 裡的 `ccbridge.il` 每 700 ms 輪詢一次，看到 `req.il` 就改名成 `run-<session>-<n>.il` 取得，然後用 `load()` 執行，外面包一層 `errset`。
+2. Allegro 裡的 `ccbridge.il` 每 700 ms 輪詢一次。同一時間只有持有 `owner.lock` 的那個 Allegro 會輪詢，它看到 `req.il` 就改名成 `run-<session>-<n>.il` 取得，然後用 `load()` 執行，外面包一層 `errset`。
 3. 結果寫進 `resp.txt`，最後才寫 `resp.done`。
 4. client 看到 `resp.done`，而且 seq 完全相符，才收下回應。
 
@@ -55,25 +55,13 @@ ERROR: req_check rejected the request; nothing was written or sent.
 
 需要 Windows、Python 3（bridge 本身只用標準函式庫；`tests/` 的離線測試要 Python 3.12 以上）和 Allegro PCB Editor／APD。驗證過的版本見「驗證範圍」一節。
 
-**1. 部署 SKILL 端。** IO 目錄固定是 `C:\SPB_Data\ccbridge`，能寫入它的帳號就能在你的 Allegro 裡執行 SKILL。`C:\SPB_Data` 若沿用寬鬆的繼承權限（例如 `Authenticated Users:(M)`，可用 `icacls C:\SPB_Data` 查看），這台電腦上的其他帳號也能寫入。所以第一次啟動載入 ccbridge 的 Allegro 之前，先用執行 Allegro 的那個帳號，在一般（不是系統管理員）的 PowerShell 建立這個資料夾並收緊權限：
+**1. 部署 SKILL 端。** 請求與回應都放在 IO 目錄 `%USERPROFILE%\.ccbridge\<電腦名>`，`ccbridge.il` 第一次載入時自動建立。能寫入這個目錄的帳號就能在你的 Allegro 裡執行 SKILL，所以它放在你自己的使用者資料夾底下，那裡預設只有你、SYSTEM 與系統管理員寫得進去。先用執行 Allegro 的那個帳號確認你的電腦也是這樣：
 
 ```powershell
-$io = 'C:\SPB_Data\ccbridge'
-New-Item -ItemType Directory -Force $io | Out-Null
-(Get-Item $io).LinkType   # 應該是空的
-(Get-Acl $io).Owner       # 應該是你自己或 BUILTIN\Administrators
-Get-ChildItem -Force $io  # 應該沒有不是你放的檔案
+icacls $env:USERPROFILE
 ```
 
-`LinkType` 不是空的、擁有者是別的帳號，或資料夾裡已經有不是你放的檔案時，先停下來找系統管理員處理，不要往下做；已經在用 ccbridge 的話，先關掉 Allegro 再跑。都符合才在同一個視窗接著跑：
-
-```powershell
-$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-icacls $io /inheritance:r /grant:r "*${me}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
-icacls $io
-```
-
-`icacls` 要回報處理成功 1 個檔案、失敗 0 個，最後列出的項目只剩你自己、`NT AUTHORITY\SYSTEM` 與 `BUILTIN\Administrators`（Administrators 群組的其他成員仍然能存取）。要還原成原本繼承的權限，跑 `icacls C:\SPB_Data\ccbridge /reset`。
+帶有 `(F)`、`(M)` 或 `(W)` 的項目應該只有你自己、`NT AUTHORITY\SYSTEM` 與 `BUILTIN\Administrators`。還有別的帳號或群組的話，先請系統管理員處理，不要往下做。只有 `(RX)` 的項目寫不進去，但讀得到請求與回應的內容。已經在用 2026-12-23 以前的版本（IO 目錄是 `C:\SPB_Data\ccbridge`）的話，照 [docs/deploy.md](docs/deploy.md) 的「從舊的 IO 目錄升級」做。
 
 接著把 `skill/ccbridge.il` 複製到 Allegro 的 SKILL 載入路徑（常見的是 `C:\SPB_Data\pcbenv\`）。`pcbenv` 裡還沒有 `allegro.ilinit` 的話，建一個只有下面這一行的純文字檔就好，不用備份。已經有的話，先把 `allegro.ilinit` 原樣複製成 `allegro.ilinit.pre-ccbridge` 當備份，再在 `allegro.ilinit` 加一行：
 
@@ -81,7 +69,7 @@ icacls $io
 load("ccbridge.il")
 ```
 
-`allegro.ilinit` 若混有非 ASCII 位元組（例如 Big5 編碼的註解），用 byte-safe 的方式附加，不要讓工具重寫整個檔案。IO 目錄若不存在，`ccbridge.il` 第一次載入時會自動建立，但不會設權限。這個路徑寫在 `allegro_eval.py` 的 `IO_DIR` 和 `ccbridge.il` 的 `ccBridgeDir`，兩邊要一致。APD 若在 `pcbenv` 裡有自己的 `apd.ilinit`，就只讀它、不讀 `allegro.ilinit`，這時 `load("ccbridge.il")` 要加在 `apd.ilinit`（見 `allegro_cookbook(topic="ilinit")`）。`pcbenv` 若也是寬鬆的權限，別的帳號改得了 `ccbridge.il` 或 `allegro.ilinit`，一樣能在你的 Allegro 裡執行程式碼，要不要一起收緊由你決定。
+`allegro.ilinit` 若混有非 ASCII 位元組（例如 Big5 編碼的註解），用 byte-safe 的方式附加，不要讓工具重寫整個檔案。IO 目錄的路徑由 `allegro_eval.py` 的 `IO_DIR` 和 `ccbridge.il` 的 `ccBridgeDir` 各自算出來，兩邊要一致；要放到別的地方，見 [docs/deploy.md](docs/deploy.md) 的「IO 目錄放在別的地方時」。APD 若在 `pcbenv` 裡有自己的 `apd.ilinit`，就只讀它、不讀 `allegro.ilinit`，這時 `load("ccbridge.il")` 要加在 `apd.ilinit`（見 `allegro_cookbook(topic="ilinit")`）。⚠ `pcbenv` 的權限要另外看：`C:\SPB_Data` 常常沿用寬鬆的繼承權限（例如 `Authenticated Users:(M)`，可用 `icacls C:\SPB_Data\pcbenv` 查看），別的帳號改得了 `ccbridge.il` 或 `allegro.ilinit`，一樣能在你的 Allegro 裡執行程式碼，要不要收緊由你決定。
 
 **2. 註冊 MCP。** 專案的 `.mcp.json`：
 
@@ -98,17 +86,17 @@ load("ccbridge.il")
 
 `<repo>` 換成 clone 的位置。找不到 `python` 時，`command` 改填 `python.exe` 的完整路徑。
 
-**3. 武裝輪詢器。** 建一個空檔 `C:\SPB_Data\ccbridge\enable`（沒有副檔名），輪詢器就會在每次載入 `ccbridge.il` 時自動武裝：
+**3. 武裝輪詢器。** 在 IO 目錄建一個空檔 `enable`（沒有副檔名），輪詢器就會在每次載入 `ccbridge.il` 時自動武裝：
 
 ```powershell
-New-Item -ItemType File C:\SPB_Data\ccbridge\enable
+New-Item -ItemType File -Force "$env:USERPROFILE\.ccbridge\$env:COMPUTERNAME\enable"
 ```
 
 17.4 一定要武裝：`allegro_sendcmd.exe` 在 17.4 上實測沒有效果，沒武裝的話請求會等到逾時。不想建這個檔，就要每次開 Allegro 都在命令列打一次 `ccbridgewatch`。17.2 的 sendcmd 有效，不武裝也能用，但它失效時請求一樣會等到逾時。
 
-> ⚠ `enable` 不要放進任何會自動同步到其他機器的目錄。武裝過的輪詢器會執行任何丟進 `req.il` 的 SKILL，能寫入 IO 目錄就等於能在你的 Allegro 裡執行程式碼，IO 目錄的權限要照第 1 步收緊。完整說明見 [docs/deploy.md](docs/deploy.md)。
+> ⚠ `enable` 不要放進任何會自動同步到其他機器的目錄。武裝過的輪詢器會執行任何丟進 `req.il` 的 SKILL，能寫入 IO 目錄就等於能在你的 Allegro 裡執行程式碼，所以不要放寬 IO 目錄的權限。路徑裡有電腦名，是為了讓漫遊的使用者資料夾不會把 `enable` 帶到另一台去武裝。完整說明見 [docs/deploy.md](docs/deploy.md)。
 
-> ⚠ 同一台電腦同時開著兩個以上載入 ccbridge 的 Allegro 時，它們共用同一個 IO 目錄，請求由先輪詢到的那個取得，可能在另一塊板子上執行，回應照樣顯示成功。要同時開第二個 Allegro，啟動時加 `-safe`，它就不會載入 `allegro.ilinit` 與 ccbridge（`-safe` 也不讀 `pcbenv` 的 `env`，元件庫路徑之類的設定會不見）。兩個 Allegro 都開著時不要用 `allegro_command`：`allegro_sendcmd.exe` 只挑第一個標題含 `Allegro` 的視窗，命令可能送進另一個 session。
+> ⚠ 同一台電腦同時開著兩個以上載入 ccbridge 的 Allegro 時，只有先取得 `owner.lock` 的那個會執行請求，其他的不會武裝，console 會印一行說明；`allegro_status` 會列出擁有者的 PID。你想改的若是另一塊板，請求仍然會在擁有者開著的那塊板上執行，所以寫入類請求最好指定設計：`allegro_eval` 的 `design` 參數，或命令列的 `--design <板名.brd>`。開著的設計不符時不會執行，回 `NOT RUN`。要換成另一個 Allegro 接手，先在擁有者的命令列打 `ccbridgeunwatch`，再到另一個打 `ccbridgewatch`。兩個 Allegro 都開著時不要用 `allegro_command`：`allegro_sendcmd.exe` 只挑第一個標題含 `Allegro` 的視窗，命令可能送進另一個 session。
 
 **4. 驗證。** 重開 Allegro，讓它載入 `ccbridge.il` 並依 `enable` 武裝（不想重開，也可以在 Allegro 命令列打 `skill load("ccbridge.il")`，`enable` 存在時載入就會武裝）。接著重開 Claude Code，跑 `allegro_status`，應該回 `bridge: responding`。也可以直接用命令列：
 
@@ -243,7 +231,7 @@ python sendcmd.py "zoom fit"
 
 產品參數都不能省：PCB 少了 `-designer` 會停在「Product Choices」對話框，APD 少了 `-product` 會印 `No licenses available, exiting program.` 就結束。APD 可用的產品名稱與怎麼試，見 [docs/headless.md 的 1.1 節](docs/headless.md#11-apdmcm)。不要經過開始功能表捷徑用的 `apd.exe`，它會拿掉路徑的引號，而且不等 Allegro 結束。
 
-照抄命令列之前先讀 [docs/headless.md](docs/headless.md)。平常用的 `allegro.ilinit` 在 headless 啟動時照樣會跑，它若會載入或同步程式碼（例如載入 ccbridge），批次都會受影響；有 `enable` 標記時，headless 行程還會跟開著的 GUI session 搶同一個 `req.il`。文件說明怎麼用 `HOME` 隔離，並附 PowerShell launcher（`.brd` 與 `.mcm` 都能跑）、SKILL harness 骨架、網路磁碟防護（防護的磁碟機要明確指定）與 extracta 的用法。
+照抄命令列之前先讀 [docs/headless.md](docs/headless.md)。平常用的 `allegro.ilinit` 在 headless 啟動時照樣會跑，它若會載入或同步程式碼（例如載入 ccbridge），批次都會受影響；有 `enable` 標記時，先啟動的 headless 行程還會佔住 `owner.lock`，讓之後開的 GUI 不能武裝。文件說明怎麼用 `HOME` 隔離，並附 PowerShell launcher（`.brd` 與 `.mcm` 都能跑）、SKILL harness 骨架、網路磁碟防護（防護的磁碟機要明確指定）與 extracta 的用法。
 
 **啟動對話框自動處理。** 用腳本開 Allegro GUI 時，開板前可能被殘留的鎖檔、舊版板子升級提示或產品等級提示（SPMHDB-212）擋住。`tools/allegro_dialog_watch.ps1` 在 `allegro.exe` 啟動後立刻執行：鎖檔只在確定是本機殘留鎖、而且沒有別的 Allegro 在跑時才覆寫，升級提示按 Yes，SPMHDB-212 只在讀到的按鈕剛好只有一個 OK 時才按（Qt 對話框靠 OCR 讀到的字判斷，只排除 Cancel、Yes、No 這類已知的按鈕字），其他對話框只回報。按了沒關的對話框最多按 3 次，之後印 `STUCK`、不再按。Allegro 17.4 的對話框是 Qt 畫的，讀不到文字，所以腳本改用 OCR；17.2 的 SPMHDB-212 是 Win32 MessageBox（`#32770`），腳本直接讀控制項。MessageBox 的按鈕文字跟著 Windows 介面語言走，腳本只認 `OK` 與繁體中文 Windows 的 `確定`。規則與限制見 [docs/dialog-watch.md](docs/dialog-watch.md)。
 
@@ -306,10 +294,12 @@ USB 差動對的目標是 90 Ω，耦合段是 100.7 Ω，其他段更高。另�
 | 元件 | 驗證過的環境 |
 |---|---|
 | 讀寫通道 v1 | SPB 23.1／Allegro X APD，SPB 17.4／APD+（live `.mcm` session） |
-| 讀寫通道 v2 | SPB 17.4：headless 與 live session |
+| 讀寫通道 v2 | SPB 17.4：headless 與 live session，包含 2026-12-23 起的使用者資料夾、單一擁有者與 `design` |
+| 讀寫通道 v2，25.1 | 只在 25.1 S050 headless 確認過能載入、武裝並回應一次請求（2026-12-23），沒有做其他驗證 |
+| 讀寫通道 v2，17.2 | 2026-12-23 的改版沒有在 17.2 上重測 |
 | qtform | SPB 17.4 |
 | 啟動對話框偵測 | SPB 17.4-2019 S024（Qt 對話框，用 OCR）；SPB 17.2-2016 S083（`#32770` 對話框，讀控制項，只處理 SPMHDB-212） |
-| v2、qtform 在 23.1、25.1 | 未驗證 |
+| v2 在 23.1，qtform 在 23.1、25.1 | 未驗證 |
 
 新舊版可以交叉使用：新的 Python 配 v1 SKILL、舊的 Python 配 v2 SKILL 都能運作，細節見 [docs/bridge-v2.md](docs/bridge-v2.md) 的「新舊交叉」。
 

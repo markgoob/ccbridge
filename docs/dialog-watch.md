@@ -287,7 +287,7 @@ N8–N10 替身加上的控制項 id 是 1000。第一次用 4（`IDRETRY`）時
 
 64／64 通過（2026-10-13）。N11–N13 是這次新增的。加上按鍵次數上限之前的版本，N11、N12 會以 exit 2 結束、也沒有 `STUCK`，因此會失敗。變異測試：拿掉逾時前再列一次視窗的檢查（N11–N13 失敗，都變成 exit 2）、視窗消失時不清掉次數（N13 失敗，只按 3 次就 `STUCK`）。按鍵次數的計算與 `STUCK` 在 Qt 路徑上另有一份程式，離線測試做不到 OCR，所以那一份沒有測試涵蓋，N11–N13 只測到 `#32770` 那一份。
 
-84／84 通過（2026-12-23）。T12、T13 是這次新增的，舊版腳本跑這 20 案時有 15 案失敗，其中 14 案把還不能確定的鎖判成 `OVERRIDE`。變異測試：拿掉行程名稱或 `PROGRAM` 的家族比對、PID 的數字與 0 檢查、`.exe` 的處理、「查無行程」以外的錯誤判斷、別的 Allegro 的檢查與它的錯誤處理，每一種都至少有一案失敗。主迴圈和 `-LockDecisionOnly` 呼叫同一個 `Get-LockDecision`，但「真的有另一個 Allegro 在跑時，對話框留著不按」沒有在實機上測過。
+84／84 通過（2026-12-23）。T12、T13 是這次新增的，舊版腳本跑這 20 案時有 15 案失敗，其中 14 案把還不能確定的鎖判成 `OVERRIDE`。變異測試：拿掉行程名稱或 `PROGRAM` 的家族比對、PID 的數字與 0 檢查、`.exe` 的處理、「查無行程」以外的錯誤判斷、別的 Allegro 的檢查與它的錯誤處理，每一種都至少有一案失敗。主迴圈和 `-LockDecisionOnly` 呼叫同一個 `Get-LockDecision`，實機結果見下方 L17–L19。
 
 ### 實機（2026-09-17）
 
@@ -330,3 +330,15 @@ L1–L4 與 L6 結束後，`%TEMP%` 都沒有殘留的 `allegro_dialog_*.png`（
 | L14 | 同上，17.4 重跑 | 與 L12 相同：`HANDLED release update -> Yes`、`HANDLED product tier notice -> OK`，11 秒後 `READY`、exit 0，板子 SHA-256 不變 |
 | L15 | 2026-10-13，監看腳本換成第三版腳本，17.2 | 與 L11 相同：`HANDLED ... (#32770 button id 2)` 只按一次（沒有 `[press n/3]`），8 秒後 `READY`、exit 0，板子 SHA-256 不變 |
 | L16 | 同上，17.4 | 與 L12 相同：`HANDLED release update -> Yes`、`HANDLED product tier notice -> OK` 各按一次，11 秒後 `READY`、exit 0，板子 SHA-256 不變 |
+
+### 實機（2026-12-23，鎖檔判定改版之後）
+
+Allegro 17.4-2019 S024，板子是 17.4 存的暫存複本，以 `-designer` 開啟，`HOME` 與 `USERPROFILE` 都指向隔離的資料夾。鎖檔是手寫的，`HOST` 是本機。
+
+| 次序 | 做法 | 結果 |
+|---|---|---|
+| L17 | `PROGRAM=allegro`，PID 指向一個活著的 PowerShell；另有一個 Allegro 開著別的板子 | `DIALOG 'Allegro PCB Designer' [REPORT:other-allegro-running]`，沒有按任何按鈕，對話框仍開著 |
+| L18 | `PROGRAM=apd`，PID 指向那個活著的 `allegro.exe`（模擬 APD 的鎖檔，不是真的 APD） | `DIALOG 'Allegro PCB Designer' [REPORT:lock-owner-alive]`，沒有按任何按鈕 |
+| L19 | 鎖檔同 L17，但沒有別的 Allegro 在跑 | `HANDLED design lock -> Yes`，接著 `READY` |
+
+三次結束後，`%TEMP%` 都沒有殘留的 `allegro_dialog_*.png`。
