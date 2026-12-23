@@ -227,20 +227,6 @@ def check_design(design: str) -> str:
     return design.replace("\\", "/")
 
 
-def _open_ends(code: str) -> list[str]:
-    """Why the code is not complete by itself; [] when it is.
-
-    Brackets that balance only together with the wrapper would close the branch
-    the design check guards, and what follows would run on any design.
-    """
-    problems = req_check._blank_strings_and_comments(code)[1]
-    toks = req_check._tokenize(code)
-    match, stray = req_check._match_brackets(toks)
-    if not problems and (stray or len(toks) in match.values()):
-        problems = ["unmatched bracket"]
-    return problems
-
-
 def wrap(code: str, seq: str, legacy: bool = False, design: str | None = None) -> str:
     """Wrap user SKILL code so its value lands in the ccBridgeRaw global.
 
@@ -250,28 +236,32 @@ def wrap(code: str, seq: str, legacy: bool = False, design: str | None = None) -
     the value becomes the sentinel ccBridgeReqError, so load() always reaches
     the end of the file. legacy=True gives the pre-v2 form, byte for byte.
 
-    With design (as check_design returned it) line 2 also compares the open
-    design, and the caller's code is evaluated only when it matches. Otherwise
-    the value is a list of a tag holding this seq and the open design. The
-    drawing name is not converted on the SKILL side: a backslash byte in it can
-    be half of a cp950 character, and a mismatch is the safe answer.
+    With design (as check_design returned it) line 2 first compares the open
+    design and raises an error when it is another one. That error leaves
+    load(), so nothing after line 2 is even read; the rest of the file is the
+    same as without design. The check does not guard a branch around the code
+    instead, because the code could then close it: the 17.4 reader ends a ;
+    comment at a form feed and continues one after a trailing backslash
+    (measured), so no reading of the text here can tell which brackets count.
+    An error out of load() leaks the port of the claimed file; ccbridge.il v2
+    has gc() close it before it deletes the file.
+
+    The drawing name is not converted on the SKILL side: a backslash byte in it
+    can be half of a cp950 character, and a mismatch is the safe answer.
     """
     body = code.rstrip()
     if legacy:
         return f'ccBridgeSeq = "{seq}"\nccBridgeRaw = progn(\n{body}\n)\n'
+    check = ""
     if design is not None:
         opened = "axlGetDrawingName()"
         want = design.lower()
         if "/" not in want:
             opened, want = f'rindex({opened} "/")', "/" + want
-        return (f'ccBridgeSeq = "{seq}"\n'
-                f'or( errset( setq( ccBridgeRaw if( equal(lowerCase(or({opened} "")) "{want}") '
-                "progn(\n"
-                f"{body}\n"
-                f') list("{DESIGN_TAG} {seq}" axlGetDrawingName()))) t) '
-                "setq( ccBridgeRaw 'ccBridgeReqError))\n")
+        check = (f'unless( equal(lowerCase(or({opened} "")) "{want}") '
+                 f'error("{DESIGN_TAG} {seq} %L" axlGetDrawingName())) ')
     return (f'ccBridgeSeq = "{seq}"\n'
-            "or( errset( setq( ccBridgeRaw progn(\n"
+            f"{check}or( errset( setq( ccBridgeRaw progn(\n"
             f"{body}\n"
             ")) t) setq( ccBridgeRaw 'ccBridgeReqError))\n")
 
@@ -977,10 +967,6 @@ def evaluate(code: str, *, iodir: str = IO_DIR, timeout: float = 30.0,
         if legacy_wrap:
             raise BridgeError("NOT SENT: design cannot be combined with legacy_wrap. "
                               "Nothing was written.")
-        problems = _open_ends(code)
-        if problems:
-            raise BridgeError("NOT SENT: with design, the code must be complete on its own: "
-                              + "; ".join(problems) + ". Nothing was written.")
 
     # Gate first, and only then touch the channel. The seq is a placeholder:
     # the checks are syntactic, so the verdict does not depend on it.
@@ -1108,15 +1094,16 @@ def _evaluate_locked(code, iodir, timeout, command, send, sendcmd, legacy_wrap,
 
 
 def _raise_on_mismatch(res: dict, design: str) -> None:
-    """NOT RUN when the reply is the tag wrap() returns for another design.
+    """NOT RUN when the reply is the error wrap() raises for another design.
 
-    The tag holds the request's own random seq, so a value the caller's code
-    returns is not taken for it. The open design is quoted as SKILL printed it.
+    It is the first thing in OUTPUT, since nothing of the caller's code ran, and
+    it holds the request's own random seq, so output of the caller's code is not
+    taken for it. The open design is quoted as SKILL printed it.
     """
-    head = f'("{DESIGN_TAG} {res["seq"]}" '
-    if res["status"] != "ok" or not res["result"].startswith(head):
+    head = f'*Error* {DESIGN_TAG} {res["seq"]} '
+    if res["status"] != "error" or not res["output"].startswith(head):
         return
-    opened = bridge_io._clean(res["result"][len(head):].removesuffix(")"), 300)
+    opened = bridge_io._clean(res["output"][len(head):].split("\n", 1)[0].rstrip(), 300)
     raise BridgeError("\n".join(
         [f'NOT RUN: request seq {res["seq"]} is for design "{design}", but the open design '
          f"is {opened}; the code was not evaluated."] + res["warnings"]))

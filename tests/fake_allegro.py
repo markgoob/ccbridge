@@ -35,6 +35,10 @@ when armed is False. owner=False gives the rule before that, where every armed
 session claims whatever it sees. watch(), unwatch() and trigger() stand for
 ccbridgewatch, ccbridgeunwatch and a sendcmd-triggered ccBridgeExec.
 
+A request that names a design is compared with the attribute `drawing` first, and
+on a mismatch the rest of the file is never read, like an error raised out of
+load().
+
 Like the real SKILL, both modes write resp.txt, resp.done and poller.state
 with CR LF line ends (SKILL_NEWLINE).
 
@@ -64,6 +68,10 @@ SEQ_OK = re.compile(r"^[0-9A-Za-z-]{1,40}$")
 SKILL_NEWLINE = "\r\n"
 V2_LINE2 = "or( errset( setq( ccBridgeRaw progn("
 LEGACY_LINE2 = "ccBridgeRaw = progn("
+# What wrap() puts in front of V2_LINE2 when the request names a design.
+DESIGN_CHECK = re.compile(
+    r'unless\( equal\(lowerCase\(or\((rindex\(axlGetDrawingName\(\) "/"\)|axlGetDrawingName\(\))'
+    r' ""\)\) "([^"]*)"\) error\("([^"]*) %L" axlGetDrawingName\(\)\)\) ')
 
 
 class _Raised(Exception):
@@ -177,6 +185,7 @@ class FakeAllegro(threading.Thread):
         self.mode = mode
         self.tick_s = tick
         self.armed = armed
+        self.drawing = "C:/x/Board_A.brd"           # axlGetDrawingName()
         self.session = session or str(int(time.time()))
         self.own = Ownership(iodir, self.session) if owner and mode == "v2" else None
         self.may_acquire = True                     # ccBridgeMayAcquire
@@ -386,6 +395,16 @@ class FakeAllegro(threading.Thread):
         if m:
             self.global_seq = m.group(1)
         wrapper = lines[1] if len(lines) > 1 else ""
+        check = DESIGN_CHECK.match(wrapper)
+        if check:
+            compared, wanted, tag = check.groups()
+            opened = self.drawing.lower()
+            if compared.startswith("rindex"):
+                opened = opened[opened.rfind("/"):]
+            if opened != wanted:                    # error() leaves load() at line 2
+                return (f'*Error* {tag} "{self.drawing}"\n*Error* load: error while loading '
+                        'file - "run.il" at line 2'), "", True
+            wrapper = wrapper[check.end():]
         body = self._body(lines)
         out = []
         try:

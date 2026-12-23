@@ -40,7 +40,7 @@ IO 目錄裡的其餘檔案（`req.il`、`run-*`、`resp.txt`、`resp.done`、`p
 
 ## IO 目錄放在別的地方時
 
-預設位置不需要自己設權限。要把 IO 目錄改到別處時，`allegro_eval.py` 的 `IO_DIR` 與 `ccbridge.il` 的 `ccBridgeDir` 都要改成同一個路徑，而且要自己把權限收緊，上一層資料夾也不能讓別的帳號改名或刪除。先關掉所有 Allegro，用執行 Allegro 的那個帳號，在一般（不是系統管理員）的 PowerShell 依序執行。先收緊、再檢查，這樣檢查之後別人就放不進新的檔案：
+預設位置不需要自己設權限。要把 IO 目錄改到別處時，`allegro_eval.py` 的 `IO_DIR` 與 `ccbridge.il` 的 `ccBridgeDir` 都要改成同一個路徑，改完要重開所有 Allegro，而且要自己把權限收緊，上一層資料夾也不能讓別的帳號改名或刪除。先關掉所有 Allegro，用執行 Allegro 的那個帳號，在一般（不是系統管理員）的 PowerShell 依序執行。先收緊、再檢查，這樣檢查之後別人就放不進新的檔案：
 
 ```powershell
 $io = 'C:\work\ccbridge'   # 換成你的路徑
@@ -82,7 +82,7 @@ Get-ChildItem -Force $io  # 應該沒有不是你放的檔案
 
 ⚠ **標記存在不等於輪詢器正在跑。** 它只在 `ccbridge.il` 載入的那一刻被讀取，所以：載入之後才建的標記什麼都沒武裝、auto-arm 可能失敗（`errset` 那條路）、`ccbridgeunwatch` 會停掉 timer 但不會刪標記、另一個 Allegro 已經是擁有者時也不會武裝。要知道**當下**的真實狀態就跑 `allegro_status` —— 它的 `bridge:` 那行直接從 live session 取 `ccBridgeTimerId`，回 `poller armed` / `poller NOT armed` / `ccbridge.il not loaded`。
 
-⚠ **`enable` 不要放進任何會自動同步到其他機器的目錄**。武裝過的輪詢器會執行任何丟進 `req.il` 的 SKILL，換句話說**能寫入 IO 目錄就等於能在 live session 裡執行程式碼**。它刻意設計成每台各自決定的本機檔案，也刻意放在 IO 目錄而不是 `pcbenv`：不要放在會同步或複製到其他機器的目錄。IO 目錄的預設位置在使用者資料夾底下，繼承那裡的權限；路徑裡有電腦名，漫遊的使用者資料夾才不會把 `enable` 帶到另一台去武裝。`USERPROFILE` 沒設、不是帶磁碟機代號的路徑、是磁碟根目錄，或指向不存在的資料夾時，`ccbridge.il` 不武裝也不執行，Python 端回 `NOT SENT`，兩邊都不會替你建立使用者資料夾。
+⚠ **`enable` 不要放進任何會自動同步到其他機器的目錄**。武裝過的輪詢器會執行任何丟進 `req.il` 的 SKILL，換句話說**能寫入 IO 目錄就等於能在 live session 裡執行程式碼**。它刻意設計成每台各自決定的本機檔案，也刻意放在 IO 目錄而不是 `pcbenv`：不要放在會同步或複製到其他機器的目錄。IO 目錄的預設位置在使用者資料夾底下，繼承那裡的權限；路徑裡有電腦名，漫遊的使用者資料夾才不會把 `enable` 帶到另一台去武裝。`USERPROFILE` 沒設、不是帶磁碟機代號的路徑，或是磁碟根目錄時，`ccbridge.il` 不武裝也不執行，Python 端回 `NOT SENT`。指向不存在的資料夾時，Python 端同樣回 `NOT SENT`；但 Allegro 啟動時會自己先把那個資料夾建出來（17.4 實測），`ccbridge.il` 看到的是已經存在的資料夾，會照常使用。所以 `USERPROFILE` 設錯時要修正環境變數，不要靠 ccbridge 擋下來。
 
 ## 同時開兩個 Allegro
 

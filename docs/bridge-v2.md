@@ -40,7 +40,7 @@ or( errset( setq( ccBridgeRaw progn(
 - seq 的格式是 `<counter>-<8 位小寫 hex>`，例如 `160-3fa9c2d1`。後半是隨機數，兩個 client 拿到同一個計數也不會撞號。
 - 使用者程式碼出錯時，內層 `errset` 把訊息印到擷取檔，值變成哨兵 `ccBridgeReqError`，`load()` 照常讀到檔尾。client 把 `ok` 加哨兵改成狀態 `error`、結果「see OUTPUT section」。
 - `wrap(code, seq, legacy=True)` 產生 v1 的包裝，逐位元組相同，只給相容性測試用。
-- 指定了 `design` 時，第 2 行多一個檢查：`axlGetDrawingName()` 的檔名（`design` 含路徑時比完整路徑）不分大小寫相同，才會計算使用者程式碼；不同就回傳一個帶有這次 seq 的哨兵與實際開著的設計，client 據此回 `NOT RUN`。`design` 只收可列印的 ASCII、不收 `"`，不合格回 `NOT SENT`，`check=False` 也不能略過。檢查之後才執行的工作（`axlShellPost` 排進去的命令）不受保護。
+- 指定了 `design` 時，第 2 行最前面多一個檢查：`axlGetDrawingName()` 的檔名（`design` 含路徑時比完整路徑）不分大小寫相同才繼續；不同就以 `error()` 中止 `load()`，訊息帶有這次的 seq 與實際開著的設計，client 據此回 `NOT RUN`。中止發生在讀到使用者程式碼之前，所以程式碼怎麼寫都不會執行。`design` 只收可列印的 ASCII、不收 `"`，不合格回 `NOT SENT`，`check=False` 也不能略過。沒有改成把使用者程式碼包在條件式裡，是因為 17.4 的讀取器遇到換頁字元會提早結束註解、註解以反斜線結尾時會延續到下一行（都是實測），程式碼可以藉此補上右括號、跑到條件式之外。檢查之後才執行的工作（`axlShellPost` 排進去的命令）不受保護。
 
 ## 回應
 
@@ -84,7 +84,7 @@ OUTPUT 是擷取檔的原樣：SKILL 在擷取內容之後固定補一個換行�
 | 判定 | 意思 | 怎麼判斷 |
 |---|---|---|
 | `NOT SENT:` | 請求沒有放出去 | lock 等不到或打不開、殘留 `req.il` 刪不掉、`req.il` 換不上去、算不出 IO 目錄、`design` 不合格 |
-| `NOT RUN:` | 已撤回，不會執行；或開著的設計和 `design` 不符，沒有執行 | `req.il` 的 SHA-256 與自己寫出的完全相同，而且刪除成功；或回應帶著這次請求的 `design` 哨兵 |
+| `NOT RUN:` | 已撤回，不會執行；或開著的設計和 `design` 不符，沒有執行 | `req.il` 的 SHA-256 與自己寫出的完全相同，而且刪除成功；或回應是這次請求的 `design` 檢查中止訊息 |
 | `CLAIMED, NO REPLY:` | Allegro 已取得，可能還在跑，也可能跑完但回應寫不出來 | `req.il` 已經不在，而 `run-*.il` 的第 1 行是自己的 seq，或 `poller.state` 的 `last_seq` 是自己的 seq |
 | `UNKNOWN:` | 證據不足 | `req.il` 仍是自己的但被佔用（holder 放手後仍可能執行）、`req.il` 讀不到、或已經不見又找不到取得紀錄 |
 
@@ -167,7 +167,7 @@ end: ok
 - **絕不自動停止輪詢**：只有 `ccbridgeunwatch` 指令會呼叫 `ccBridgeUnwatch`。刪不掉的檔案先 `gc()` 一次再試（實測 `gc()` 會關掉 `load()` 洩漏的 port），仍刪不掉就放進 graves，上限 200 個，每 15 tick 重試，累積到 100 個時提示重開 Allegro。
 - **busy 不自動清除**：timer 在 `axlEnter*` 與阻擋式表單期間仍會觸發，自動清除會變成巢狀執行。卡住時用 `ccbridgereset` 或重開 Allegro。
 - **載入時**：只有 `enable` 標記存在而且取得擁有權才做事。先清掉遺留的 `run-*` 與 v1 的 `out.tmp`；過期的 `req.il` 刪得掉就刪，刪不掉就以修改時間隔離（讀不到修改時間就隔離到刪除成功為止），永不執行，但照樣武裝輪詢。
-- **重新載入安全**：除了 `ccBridgeDir` 與 `ccBridgeVersion`，所有全域變數都以 `boundp` 保護，v2 重新載入 v2 時，timer、進行中的 seq 與 claim 都不受影響。
+- **重新載入安全**：除了 `ccBridgeDir` 與 `ccBridgeVersion`，所有全域變數都以 `boundp` 保護，v2 重新載入 v2 時，timer、進行中的 seq 與 claim 都不受影響。例外是改過 `ccBridgeDir` 的檔案：擁有權只看 `owner.lock` 是不是還開著，不看它在哪個目錄，所以擁有者在同一個 session 內重新載入、換到新目錄之後，會繼續自認是擁有者，新目錄可能同時有兩個（17.4 實測）。換目錄一定要重開所有 Allegro。
 - **timer callback 是 `ccBridgePoll2`**：收到的 timerId 不是 `ccBridgeTimerId` 就移除自己，所以在同一個 session 以 v1 覆蓋 v2 不會留下孤兒 timer。舊名 `ccBridgePoll` 保留為轉接，讓 v1 升級到 v2 時沿用的 v1 timer 也跑 v2 的邏輯。
 - `ccBridgeRespond` 保留 v1 的四個參數，因為 session 內升級時仍在執行的 v1 `ccBridgeExec` 會以這個名字呼叫它。
 - **區域變數一律以 `ccb2_` 開頭**：SKILL 的 prog/let 區域變數是動態繫結，請求的程式碼在 `ccBridgeRun` 裡面執行，指派 `_run`、`_out` 這類名字就會改到 `ccBridgeRun` 自己的變數。實測：請求把 `_run`、`_out` 設成另一個檔案，結果那個檔案被複製進 OUTPUT、然後被刪掉，真正的 `run-*` 檔反而留在原地。所有函式的區域變數與參數（`ccBridgeRespond`、`ccBridgePoll`、`ccBridgePoll2` 的參數除外，它們的簽名是外部固定的）都改成 `ccb2_` 開頭，靜態測試會檢查。
@@ -177,7 +177,7 @@ end: ok
 
 | 組合 | 結果 |
 |---|---|
-| 新 Python、v1 SKILL | 可用。包裝裡的 `errset` 讓執行期錯誤不再使 v1 停止。v1 仍因其他原因（防毒、子行程）停止時，Python 在造成停止的那個回應就偵測到：回應沒有 `bridge: 2`，而 `req.il` 仍是自己寫的內容。這時附上警告與 holder、刪掉殘留檔，並寫入 `client.state.json` 的 `v1_stop`；之後的逾時會說 v1 停止了、ccbridge.il 有載入 |
+| 新 Python、v1 SKILL | 可用。包裝裡的 `errset` 讓執行期錯誤不再使 v1 停止。v1 仍因其他原因（防毒、子行程）停止時，Python 在造成停止的那個回應就偵測到：回應沒有 `bridge: 2`，而 `req.il` 仍是自己寫的內容。這時附上警告與 holder、刪掉殘留檔，並寫入 `client.state.json` 的 `v1_stop`；之後的逾時會說 v1 停止了、ccbridge.il 有載入。不要對 v1 使用 `design`：設計不符時會中止 `load()`，v1 不會回收洩漏的 port，就會停止輪詢 |
 | 舊 Python、v2 SKILL | 可用。舊的就地寫入在檔案關閉前握著 `req.il`，改名取得會失敗，所以不會取得寫到一半的檔案。多出的回應標頭會被忽略。舊 client 不取 `client.lock`，與新 client 同時使用仍可能互相覆蓋，這在 v1 就是如此 |
 | v2 退回 v1 | v1 忽略 `run-*`、`poller.state`、`client.*`。新 Python 找不到這次 session 的 state，就改用 v1 的診斷 |
 

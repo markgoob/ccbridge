@@ -3325,8 +3325,9 @@ class DesignParameter(FakeCase):
         self.assertTrue(text.startswith("NOT SENT:"), text)
         return text
 
-    def answer(self, reply, design="Board_A.brd", code="count") -> tuple[str, dict | str]:
-        """evaluate() against a hand-made reply; reply(seq) gives the RESULT text."""
+    def answer(self, reply, design="Board_A.brd", code="count",
+               check=True) -> tuple[str, dict | str]:
+        """evaluate() against a hand-made reply: reply(seq) gives status, RESULT, OUTPUT."""
         d = self.make_iodir()
         sent = []
 
@@ -3335,12 +3336,13 @@ class DesignParameter(FakeCase):
             os.remove(os.path.join(iodir, "req.il"))
             for name in ("resp.txt", "resp.done"):
                 open(os.path.join(iodir, name), "w").close()
-            status, result = reply(seq)
-            return {"seq": seq, "status": status, "output": "", "result": result,
+            status, result, output = (*reply(seq), "")[:3]
+            return {"seq": seq, "status": status, "output": output, "result": result,
                     "bridge": "2", "claim": "1-1", "capture": "yes", "complete": True}
         with mock.patch.object(allegro_eval, "_wait_response", take):
             try:
-                got = allegro_eval.evaluate(code, iodir=d, send=False, timeout=5, design=design)
+                got = allegro_eval.evaluate(code, iodir=d, send=False, timeout=5, design=design,
+                                            check=check)
             except allegro_eval.BridgeError as exc:
                 got = str(exc)
         self.assertEqual([n for n in os.listdir(d) if n.startswith("resp")], [],
@@ -3348,32 +3350,31 @@ class DesignParameter(FakeCase):
         return sent[0], got
 
     def test_request_text_is_exact(self):
-        name = allegro_eval.wrap("count", self.SEQ, design="Board_A.brd").split("\n")
-        self.assertEqual(name, [
-            f'ccBridgeSeq = "{self.SEQ}"',
-            'or( errset( setq( ccBridgeRaw if( equal(lowerCase(or(rindex(axlGetDrawingName() "/")'
-            ' "")) "/board_a.brd") progn(',
-            "count",
-            f') list("ccBridgeDesignMismatch {self.SEQ}" axlGetDrawingName()))) t) '
-            "setq( ccBridgeRaw 'ccBridgeReqError))", ""])
+        plain = allegro_eval.wrap("count", self.SEQ).split("\n")
         path = "C:/work/Rev 2/Board_A.brd"
-        full = allegro_eval.wrap("count", self.SEQ, design=path)
-        self.assertEqual(full.split("\n")[1],
-                         "or( errset( setq( ccBridgeRaw if( equal(lowerCase(or("
-                         f'axlGetDrawingName() "")) "{path.lower()}") progn(')
-        for text in ("\n".join(name), full):
+        for design, compared in (
+                ("Board_A.brd", '(rindex(axlGetDrawingName() "/") "")) "/board_a.brd")'),
+                (path, f'(axlGetDrawingName() "")) "{path.lower()}")')):
+            text = allegro_eval.wrap("count", self.SEQ, design=design)
+            lines = text.split("\n")
+            self.assertEqual(lines[1], f"unless( equal(lowerCase(or{compared} "
+                             f'error("ccBridgeDesignMismatch {self.SEQ} %L" axlGetDrawingName())) '
+                             "or( errset( setq( ccBridgeRaw progn(")
+            self.assertTrue(lines[1].endswith(") " + plain[1]))
+            self.assertEqual(lines[:1] + lines[2:], plain[:1] + plain[2:],
+                             "everything but line 2 is the plain wrapper")
             self.assertEqual(req_check.check_text(text), [])
 
     def test_backslashes_and_case_are_normalised_before_the_request(self):
         path = "C:/work/Sub/BOARD_A.brd"
         for design in (path.replace("/", "\\", 2), path.lower()):
             sent, got = self.answer(lambda seq: ("ok", "7"), design=design)
-            self.assertIn(f'"{path.lower()}") progn(', sent)
+            self.assertIn(f'"{path.lower()}") error(', sent)
             self.assertNotIn("\\", sent)
             self.assertEqual(got["result"], "7")
         # A name that only looks like SKILL syntax or a format stays plain text.
         sent, _ = self.answer(lambda seq: ("ok", "t"), design="a')%s;(b.brd")
-        self.assertIn('"/a\')%s;(b.brd") progn(', sent)
+        self.assertIn('"/a\')%s;(b.brd") error(', sent)
         self.assertEqual(req_check.check_text(sent), [])
 
     def test_unusable_designs_are_not_sent(self):
@@ -3384,37 +3385,83 @@ class DesignParameter(FakeCase):
                 self.assertIn("design", self.not_sent(bad, check=False))
         self.assertIn("legacy_wrap", self.not_sent("a.brd", legacy_wrap=True))
 
-    def test_code_cannot_step_out_of_the_check(self):
-        # These balance only together with the wrapper, and would leave the
-        # guarded branch: what follows would run whatever design is open.
-        for code in ("nil)\naxlSaveDesign()\nprogn(nil", "t))", "(t", '"open', "/* open",
-                     "t ]\naxlSaveDesign()", "t }", "list(1 [2)]"):
-            for check in (True, False):
-                self.assertIn("design", self.not_sent("a.brd", code=code, check=check))
-        sent, got = self.answer(lambda seq: ("ok", "t"), code='list(")" 1) ; )')
-        self.assertEqual(got["status"], "ok")
+    # Each of these got past a check that only guarded a branch around the code
+    # (measured on 17.4, where a ; comment ends at a form feed and goes on after
+    # a trailing backslash), or would by its brackets alone.
+    HOSTILE = (
+        "nil ; \f ) hC = 99)) t) progn(progn(progn(nil",
+        "nil ; \\\nprogn(progn(progn(progn(progn(\n) hC = 99)) t) nil",
+        "hC = 99 ; x \\",
+        "nil)\naxlSaveDesign()\nprogn(nil", "t)))) hC = 99", "(t", '"open', "/* open",
+    )
+
+    def test_the_check_is_over_before_any_caller_text(self):
+        expected = allegro_eval.wrap("t", self.SEQ, design="a.brd").split("\n")[1]
+        check, sep, _ = expected.partition("or( errset(")
+        self.assertTrue(sep)
+        self.assertEqual(req_check._blank_strings_and_comments(check)[1], [], check)
+        for code in self.HOSTILE:
+            sent, got = self.answer(lambda seq: ("ok", "t"), design="a.brd", code=code,
+                                    check=False)
+            self.assertEqual(sent.split("\n")[1].replace(got["seq"], self.SEQ), expected,
+                             repr(code))
+
+    def test_mismatch_evaluates_nothing_and_leaves_nothing(self):
+        d = self.make_iodir()
+        fake = self.start_fake(d, "v2")
+        fake.leak_on_error = True                    # load() keeps the claimed file open
+        for design, runs in (("board_a.BRD", True), ("C:/x/BOARD_A.brd", True),
+                             ("other.brd", False), ("C:/temp/Board_A.brd", False)):
+            before = fake.counter
+            try:
+                res = allegro_eval.evaluate("count", iodir=d, send=False, timeout=10,
+                                            design=design)
+                self.assertEqual(res["status"], "ok")
+            except allegro_eval.BridgeError as exc:
+                self.assertTrue(str(exc).startswith("NOT RUN:"), exc)
+                self.assertIn("C:/x/Board_A.brd", str(exc))
+            self.assertEqual(fake.counter - before, int(runs), design)
+        res = allegro_eval.evaluate("error", iodir=d, send=False, timeout=10,
+                                    design="Board_A.brd")
+        self.assertEqual((res["status"], res["result"]), ("error", "see OUTPUT section"))
+        deadline = time.time() + 5
+        while any(n.startswith("run-") for n in os.listdir(d)) and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual([n for n in os.listdir(d) if n.startswith("run-")], [])
+        self.assertEqual(fake.graves, [])
+
+    @staticmethod
+    def mismatch(seq: str, shown: str = '"C:/x/other.brd"') -> str:
+        """OUTPUT as 17.4 writes it when line 2 raises."""
+        return (f"*Error* ccBridgeDesignMismatch {seq} {shown}\n"
+                '*Error* load: error while loading file - "C:/x/run-1-1.il" at line 2\n')
 
     def test_mismatch_is_not_run_and_names_both_designs(self):
-        _, text = self.answer(
-            lambda seq: ("ok", f'("ccBridgeDesignMismatch {seq}" "C:/x/other.brd")'))
-        self.assertTrue(text.startswith("NOT RUN:"), text)
-        self.assertIn("C:/x/other.brd", text)
-        self.assertIn("Board_A.brd", text)
-        # An odd drawing name must not turn a mismatch into a normal answer.
-        for shown in ("nil", '"a\\"b\nc"', '"\u8a31"', '""'):
-            _, text = self.answer(
-                lambda seq, s=shown: ("ok", f'("ccBridgeDesignMismatch {seq}" {s})'))
+        for shown in ('"C:/x/other.brd"', "nil", '"a\\"b"', '"\u8a31"', '""'):
+            _, text = self.answer(lambda seq: ("error", "see OUTPUT section",
+                                               self.mismatch(seq, shown)))
             self.assertTrue(text.startswith("NOT RUN:"), text)
+            self.assertIn("Board_A.brd", text)
+            self.assertNotIn("error while loading", text)
+        _, text = self.answer(lambda seq: ("error", "see OUTPUT section", self.mismatch(seq)))
+        self.assertIn('the open design is "C:/x/other.brd";', text)
 
     def test_other_answers_stay_answers(self):
-        mine = '("ccBridgeDesignMismatch 1-00000000" "C:/x/other.brd")'
-        _, got = self.answer(lambda seq: ("ok", mine))
-        self.assertEqual((got["status"], got["result"]), ("ok", mine))
-        _, got = self.answer(lambda seq: ("ok", f'("ccBridgeDesignMismatch {seq}" "x")'),
-                             design=None)
-        self.assertEqual(got["status"], "ok", "without design nothing is a mismatch")
-        _, got = self.answer(lambda seq: ("ok", "ccBridgeReqError"))
-        self.assertEqual(got["status"], "error", "a failed check is an error, not a result")
+        ordinary = (
+            ("another seq", "error", lambda seq: self.mismatch("1-00000000")),
+            ("a longer seq", "error", lambda seq: self.mismatch(seq + "0")),
+            ("not at the start", "error", lambda seq: "printed first\n" + self.mismatch(seq)),
+            ("status ok", "ok", lambda seq: self.mismatch(seq)),
+        )
+        for name, status, output in ordinary:
+            with self.subTest(name):
+                _, got = self.answer(lambda seq: (status, "x", output(seq)))
+                self.assertIsInstance(got, dict, got)
+                self.assertEqual((got["status"], got["result"]), (status, "x"))
+        _, got = self.answer(lambda seq: ("error", "x", self.mismatch(seq)), design=None)
+        self.assertEqual(got["status"], "error", "without design nothing is a mismatch")
+        _, got = self.answer(lambda seq: ("ok", "ccBridgeReqError", "*Error* eval: undefined"))
+        self.assertEqual(got["status"], "error", "a runtime error on the right design")
 
     def test_cli_and_mcp_pass_the_design_on(self):
         seen = []
