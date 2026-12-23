@@ -236,15 +236,20 @@ def wrap(code: str, seq: str, legacy: bool = False, design: str | None = None) -
     the value becomes the sentinel ccBridgeReqError, so load() always reaches
     the end of the file. legacy=True gives the pre-v2 form, byte for byte.
 
-    With design (as check_design returned it) line 2 first compares the open
-    design and raises an error when it is another one. That error leaves
-    load(), so nothing after line 2 is even read; the rest of the file is the
-    same as without design. The check does not guard a branch around the code
-    instead, because the code could then close it: the 17.4 reader ends a ;
-    comment at a form feed and continues one after a trailing backslash
-    (measured), so no reading of the text here can tell which brackets count.
-    An error out of load() leaks the port of the claimed file; ccbridge.il v2
-    has gc() close it before it deletes the file.
+    With design (as check_design returned it) line 2 compares the open design
+    and raises an error when it is another one. That error leaves load() before
+    the caller's code is read. The check must be the only thing on its line:
+    load() reads every form that starts on a line before it evaluates the first
+    of them (measured on 17.4), so code belonging to a form that starts next to
+    the check is read first, and a read-time #.(...) in it runs. The wrapper
+    therefore starts on line 3, in front of the caller's first line, which
+    keeps the line numbers; only the column on that line shifts.
+
+    A branch around the code would not do instead of an error, because the code
+    could close it: the 17.4 reader ends a ; comment at a form feed and
+    continues one after a trailing backslash (measured). An error out of load()
+    leaks the port of the claimed file; ccbridge.il v2 has gc() close it before
+    it deletes the file.
 
     The drawing name is not converted on the SKILL side: a backslash byte in it
     can be half of a cp950 character, and a mismatch is the safe answer.
@@ -252,17 +257,17 @@ def wrap(code: str, seq: str, legacy: bool = False, design: str | None = None) -
     body = code.rstrip()
     if legacy:
         return f'ccBridgeSeq = "{seq}"\nccBridgeRaw = progn(\n{body}\n)\n'
-    check = ""
+    head = "or( errset( setq( ccBridgeRaw progn(\n"
     if design is not None:
         opened = "axlGetDrawingName()"
         want = design.lower()
         if "/" not in want:
             opened, want = f'rindex({opened} "/")', "/" + want
-        check = (f'unless( equal(lowerCase(or({opened} "")) "{want}") '
-                 f'error("{DESIGN_TAG} {seq} %L" axlGetDrawingName())) ')
+        head = (f'unless( equal(lowerCase(or({opened} "")) "{want}") '
+                f'error("{DESIGN_TAG} {seq} %L" axlGetDrawingName()))\n'
+                "or( errset( setq( ccBridgeRaw progn( ")
     return (f'ccBridgeSeq = "{seq}"\n'
-            f"{check}or( errset( setq( ccBridgeRaw progn(\n"
-            f"{body}\n"
+            f"{head}{body}\n"
             ")) t) setq( ccBridgeRaw 'ccBridgeReqError))\n")
 
 

@@ -13,6 +13,7 @@ the wrapped request):
                    process that inherited it); release with release_holds()
     unwatch        run ccbridgeunwatch from inside the request
     unwatch+watch  the same, then ccbridgewatch before the request ends
+    #.count        increment the counter when the text is read; result t
     nest           while running, overwrite the global seq, the way a nested
                    request loaded in the same session would
     anything else  result ("pong" "FAKE") if it mentions pong, else t
@@ -68,10 +69,10 @@ SEQ_OK = re.compile(r"^[0-9A-Za-z-]{1,40}$")
 SKILL_NEWLINE = "\r\n"
 V2_LINE2 = "or( errset( setq( ccBridgeRaw progn("
 LEGACY_LINE2 = "ccBridgeRaw = progn("
-# What wrap() puts in front of V2_LINE2 when the request names a design.
+# The design check wrap() puts on line 2 when the request names a design.
 DESIGN_CHECK = re.compile(
     r'unless\( equal\(lowerCase\(or\((rindex\(axlGetDrawingName\(\) "/"\)|axlGetDrawingName\(\))'
-    r' ""\)\) "([^"]*)"\) error\("([^"]*) %L" axlGetDrawingName\(\)\)\) ')
+    r' ""\)\) "([^"]*)"\) error\("([^"]*) %L" axlGetDrawingName\(\)\)\)')
 
 
 class _Raised(Exception):
@@ -394,17 +395,24 @@ class FakeAllegro(threading.Thread):
         m = re.match(r'^ccBridgeSeq = "(.*)"$', lines[0]) if lines else None
         if m:
             self.global_seq = m.group(1)
-        wrapper = lines[1] if len(lines) > 1 else ""
-        check = DESIGN_CHECK.match(wrapper)
+        check = DESIGN_CHECK.match(lines[1]) if len(lines) > 1 else None
         if check:
             compared, wanted, tag = check.groups()
             opened = self.drawing.lower()
             if compared.startswith("rindex"):
                 opened = opened[opened.rfind("/"):]
+            # load() reads every form that starts on a line before it evaluates
+            # the first one (measured on 17.4). A form that starts next to the
+            # check is therefore read to its end, whatever the check says.
+            beside = lines[1][check.end():].strip()
             if opened != wanted:                    # error() leaves load() at line 2
+                if beside:
+                    self._read_time("\n".join([beside, *lines[2:]]))
                 return (f'*Error* {tag} "{self.drawing}"\n*Error* load: error while loading '
                         'file - "run.il" at line 2'), "", True
-            wrapper = wrapper[check.end():]
+        lines = self._plain(lines)
+        self._read_time("\n".join(lines[1:]))
+        wrapper = lines[1] if len(lines) > 1 else ""
         body = self._body(lines)
         out = []
         try:
@@ -416,10 +424,26 @@ class FakeAllegro(threading.Thread):
             return "\n".join(out), "", True
         return "\n".join(out), result, False
 
+    def _read_time(self, text: str) -> None:
+        """#.count is evaluated while the text is read, not when it runs."""
+        self.counter += text.count("#.count")
+
     @staticmethod
-    def _body(lines: list[str]) -> str:
+    def _plain(lines: list[str]) -> list[str]:
+        """The lines of the same request without its design check."""
+        check = DESIGN_CHECK.match(lines[1]) if len(lines) > 1 else None
+        if not check:
+            return lines
+        beside = lines[1][check.end():].strip()
+        if beside:
+            return [lines[0], beside, *lines[2:]]
+        head, _, first = lines[2].partition("progn(")
+        return [lines[0], head + "progn(", first, *lines[3:]]
+
+    @classmethod
+    def _body(cls, lines: list[str]) -> str:
         """The caller's code: line 3 up to the wrapper's closing line."""
-        ls = list(lines)
+        ls = cls._plain(lines)[:]
         while ls and ls[-1] == "":
             ls.pop()
         return "\n".join(ls[2:-1]).strip() if len(ls) > 3 else ""

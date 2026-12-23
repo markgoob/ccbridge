@@ -3350,26 +3350,35 @@ class DesignParameter(FakeCase):
         return sent[0], got
 
     def test_request_text_is_exact(self):
-        plain = allegro_eval.wrap("count", self.SEQ).split("\n")
         path = "C:/work/Rev 2/Board_A.brd"
         for design, compared in (
                 ("Board_A.brd", '(rindex(axlGetDrawingName() "/") "")) "/board_a.brd")'),
                 (path, f'(axlGetDrawingName() "")) "{path.lower()}")')):
-            text = allegro_eval.wrap("count", self.SEQ, design=design)
-            lines = text.split("\n")
-            self.assertEqual(lines[1], f"unless( equal(lowerCase(or{compared} "
-                             f'error("ccBridgeDesignMismatch {self.SEQ} %L" axlGetDrawingName())) '
-                             "or( errset( setq( ccBridgeRaw progn(")
-            self.assertTrue(lines[1].endswith(") " + plain[1]))
-            self.assertEqual(lines[:1] + lines[2:], plain[:1] + plain[2:],
-                             "everything but line 2 is the plain wrapper")
+            text = allegro_eval.wrap("count\nt", self.SEQ, design=design)
+            self.assertEqual(text.split("\n"), [
+                f'ccBridgeSeq = "{self.SEQ}"',
+                f"unless( equal(lowerCase(or{compared} "
+                f'error("ccBridgeDesignMismatch {self.SEQ} %L" axlGetDrawingName()))',
+                "or( errset( setq( ccBridgeRaw progn( count",
+                "t",
+                ")) t) setq( ccBridgeRaw 'ccBridgeReqError))", ""])
             self.assertEqual(req_check.check_text(text), [])
+
+    def test_code_keeps_its_line_numbers_and_the_plain_wrapper(self):
+        for code in ("count", "a\nb\n\nc", "\nb", "; note\nb", *self.HOSTILE):
+            text = allegro_eval.wrap(code, self.SEQ, design="a.brd")
+            lines = text.split("\n")
+            for k, line in enumerate(code.rstrip().split("\n"), 1):
+                self.assertTrue(lines[k + 1].endswith(line), f"line {k} of {code!r}")
+            seq, _check, rest = text.split("\n", 2)
+            self.assertEqual(seq + "\n" + rest.replace("progn( ", "progn(\n", 1),
+                             allegro_eval.wrap(code, self.SEQ), repr(code))
 
     def test_backslashes_and_case_are_normalised_before_the_request(self):
         path = "C:/work/Sub/BOARD_A.brd"
         for design in (path.replace("/", "\\", 2), path.lower()):
             sent, got = self.answer(lambda seq: ("ok", "7"), design=design)
-            self.assertIn(f'"{path.lower()}") error(', sent)
+            self.assertIn(f'"{path.lower()}") error(', sent.split("\n")[1])
             self.assertNotIn("\\", sent)
             self.assertEqual(got["result"], "7")
         # A name that only looks like SKILL syntax or a format stays plain text.
@@ -3385,26 +3394,50 @@ class DesignParameter(FakeCase):
                 self.assertIn("design", self.not_sent(bad, check=False))
         self.assertIn("legacy_wrap", self.not_sent("a.brd", legacy_wrap=True))
 
-    # Each of these got past a check that only guarded a branch around the code
-    # (measured on 17.4, where a ; comment ends at a form feed and goes on after
-    # a trailing backslash), or would by its brackets alone.
+    # Texts that ran on the wrong design, or hid the answer, under an earlier
+    # layout of the check (measured on 17.4), or would by their brackets alone.
     HOSTILE = (
+        "#.(hC = 99)", "nil #.(hC = 99) )",
         "nil ; \f ) hC = 99)) t) progn(progn(progn(nil",
         "nil ; \\\nprogn(progn(progn(progn(progn(\n) hC = 99)) t) nil",
-        "hC = 99 ; x \\",
+        "hC = 99 ; x \\", "+ 1", "\0", "hC = 99\rnil",
         "nil)\naxlSaveDesign()\nprogn(nil", "t)))) hC = 99", "(t", '"open', "/* open",
     )
 
-    def test_the_check_is_over_before_any_caller_text(self):
+    def test_line_two_is_the_check_and_nothing_else(self):
         expected = allegro_eval.wrap("t", self.SEQ, design="a.brd").split("\n")[1]
-        check, sep, _ = expected.partition("or( errset(")
-        self.assertTrue(sep)
-        self.assertEqual(req_check._blank_strings_and_comments(check)[1], [], check)
+        self.assertTrue(expected.startswith("unless( ") and expected.endswith("))"))
+        self.assertEqual(req_check._blank_strings_and_comments(expected)[1], [], expected)
+        code = req_check._blank_strings_and_comments(expected)[0]
+        self.assertEqual(SkillSource.span(code, 0), (len("unless"), len(code) - 1),
+                         "one form, from the first character to the last")
         for code in self.HOSTILE:
             sent, got = self.answer(lambda seq: ("ok", "t"), design="a.brd", code=code,
                                     check=False)
             self.assertEqual(sent.split("\n")[1].replace(got["seq"], self.SEQ), expected,
                              repr(code))
+
+    def test_code_evaluated_while_it_is_read_does_not_run_on_another_design(self):
+        d = self.make_iodir()
+        fake = self.start_fake(d, "v2")
+        for code in ("#.count", "t\n#.count"):
+            with self.assertRaises(allegro_eval.BridgeError) as cm:
+                allegro_eval.evaluate(code, iodir=d, send=False, timeout=10, design="other.brd")
+            self.assertTrue(str(cm.exception).startswith("NOT RUN:"), cm.exception)
+            self.assertEqual(fake.counter, 0, repr(code))
+        allegro_eval.evaluate("#.count", iodir=d, send=False, timeout=10, design="Board_A.brd")
+        self.assertEqual(fake.counter, 1, "the payload does work on the right design")
+
+    def test_the_right_design_changes_nothing_for_the_code(self):
+        d = self.make_iodir()
+        fake = self.start_fake(d, "v2")
+        for code in ("print:one", "print:one\ntwo\n\nthree", "\nprint:one", "; note\nt", "error"):
+            seen = []
+            for design in (None, "Board_A.brd"):
+                res = allegro_eval.evaluate(code, iodir=d, send=False, timeout=10, design=design)
+                seen.append((res["status"], res["result"], res["output"], fake.executed[-1][1]))
+            self.assertEqual(seen[0], seen[1], repr(code))
+            self.assertEqual(seen[0][3], code.strip())
 
     def test_mismatch_evaluates_nothing_and_leaves_nothing(self):
         d = self.make_iodir()
