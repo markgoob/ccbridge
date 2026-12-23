@@ -8,6 +8,9 @@ No Allegro and no OCR of a real dialog:
           [-NativeControls]
   T11     rule match on OCR text read from a window of a given class,
           -RuleMatchOnly -OcrText -OcrWindowClass (a #32770 read by OCR)
+  T12-T13 lock rule again, with Get-Process shadowed by a function of the
+          same name, so an Allegro or APD process can be faked by PID and
+          name without starting one; T13b holds the .lck open exclusively
   N1-N13  the whole watcher against a stand-in: a powershell.exe that opens a
           large "Allegro PCB Designer" form and a real Win32 MessageBox
           (#32770) owned by it; -AllegroPid is the stand-in's pid. N5-N10
@@ -21,8 +24,10 @@ No Allegro and no OCR of a real dialog:
           three must end with exit 3
 
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\test_allegro_dialog_watch.ps1
+      [-Only <regex>]      # only the cases whose id matches, e.g. '^T1[23]'
 
-Only T2 and T3 may return OVERRIDE. Exit 0 when every case matches.
+Only T2, T3, T12j, T13f and T13h may return OVERRIDE. Exit 0 when every case
+matches; with -Only, when every selected case does (none selected is exit 1).
 
 N1-N13 put a message box on the screen, for about 30 seconds (N13, which
 runs to its timeout) and 15 seconds or less for the others, and it takes the
@@ -31,6 +36,7 @@ without the watcher (N1, N7 and N9 then fail with no HANDLED line, N2-N6, N8
 and N10 with the box closed). N11-N13 drop the WM_COMMAND that Enter or
 Space sends, so a key press does not close their box.
 #>
+param([string] $Only = '')
 $ErrorActionPreference = 'Stop'
 $watch = Join-Path $PSScriptRoot 'allegro_dialog_watch.ps1'
 $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -66,6 +72,75 @@ $cases = @(
     @{ Id = 'T6a'; Lock = @{ PROGRAM = 'allegro'; PID = $deadPid };              Expect = 'REPORT:incomplete-lock' }
     @{ Id = 'T6b'; Lock = @{ HOST = $me; PROGRAM = 'allegro' };                  Expect = 'REPORT:incomplete-lock' }
     @{ Id = 'T7';  Lock = @{ HOST = 'OTHERPC'; PROGRAM = 'allegro'; PID = $deadPid }; Expect = 'REPORT:other-host' }
+)
+
+# Get-Process as the watcher sees it in T12 and T13. -Id: a faked process, an
+# error, or the real cmdlet (for a PID nobody has). No -Id: the faked processes
+# only, so a real Allegro on this machine does not change a result.
+# $global: because $script: inside the function would mean the watcher's scope.
+$shadowCode = @'
+param([string] $Watch, [string] $Board, [int] $OwnPid, [string] $Fakes, [string] $Fail)
+$global:procs = @{}
+foreach ($f in ($Fakes -split ',' | Where-Object { $_ })) { $k, $v = $f -split '=', 2; $global:procs[[int]$k] = $v }
+function Get-Process {
+    [CmdletBinding()] param([int] $Id, [string[]] $Name)
+    $kind = if ($PSBoundParameters.ContainsKey('Id')) { 'id' } else { 'list' }
+    if ($Fail -eq $kind) {
+        $e = New-Object System.ComponentModel.Win32Exception 5
+        $PSCmdlet.WriteError((New-Object System.Management.Automation.ErrorRecord $e, 'FakeAccessDenied', 'PermissionDenied', $Id))
+        return
+    }
+    if ($kind -eq 'list') {
+        foreach ($k in $global:procs.Keys) { New-Object psobject -Property @{ Id = $k; ProcessName = $global:procs[$k] } }
+        return
+    }
+    if ($global:procs.ContainsKey($Id)) { return New-Object psobject -Property @{ Id = $Id; ProcessName = $global:procs[$Id] } }
+    Microsoft.PowerShell.Management\Get-Process -Id $Id
+}
+$a = @{ LockDecisionOnly = $true; DesignPath = $Board }
+if ($OwnPid) { $a['AllegroPid'] = $OwnPid }
+& $Watch @a
+'@
+
+function Invoke-ShadowedDecision($c, [string] $board) {
+    $script = Join-Path $dir 'shadow.ps1'
+    [System.IO.File]::WriteAllText($script, $shadowCode)
+    $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Watch', $watch, '-Board', $board)
+    if ($c.OwnPid) { $argv += @('-OwnPid', $c.OwnPid) }
+    if ($c.Fakes) { $argv += @('-Fakes', $c.Fakes) }
+    if ($c.Fail) { $argv += @('-Fail', $c.Fail) }
+    $hold = if ($c.Hold) { [System.IO.File]::Open("$board.lck", 'Open', 'Read', 'None') }
+    try { $out = & $ps @argv } finally { if ($hold) { $hold.Dispose() } }
+    return (@($out) -join ' ').Trim()
+}
+
+# 41001 is the faked lock owner, 41005 the watched Allegro, 41009 another one.
+$shadowed = @(
+    # APD runs as allegro.exe but writes PROGRAM=apd.
+    @{ Id = 'T12a'; Lock = @{ HOST = $me; PROGRAM = 'apd'; PID = 41001 };         Fakes = '41001=allegro';  Expect = 'REPORT:lock-owner-alive' }
+    @{ Id = 'T12b'; Lock = @{ HOST = $me; PROGRAM = 'allegro.exe'; PID = 41001 }; Fakes = '41001=allegro';  Expect = 'REPORT:lock-owner-alive' }
+    @{ Id = 'T12c'; Lock = @{ HOST = $me; PROGRAM = 'Allegro.EXE'; PID = 41001 }; Fakes = '41001=ALLEGRO';  Expect = 'REPORT:lock-owner-alive' }
+    @{ Id = 'T12d'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = '-1' };      Expect = 'REPORT:incomplete-lock' }
+    @{ Id = 'T12e'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = '0' };       Expect = 'REPORT:incomplete-lock' }
+    @{ Id = 'T12f'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = "+$deadPid" }; Expect = 'REPORT:incomplete-lock' }
+    @{ Id = 'T12g'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = '99999999999' }; Expect = 'REPORT:incomplete-lock' }
+    @{ Id = 'T12h'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = 41001 };     Fakes = '41001=apd';      Expect = 'REPORT:lock-owner-alive' }
+    @{ Id = 'T12i'; Lock = @{ HOST = $me; PROGRAM = 'sip'; PID = 41001 };         Fakes = '41001=cdnsip';   Expect = 'REPORT:lock-owner-alive' }
+    @{ Id = 'T12j'; Lock = @{ HOST = $me; PROGRAM = 'allegro.exe'; PID = 41001 }; Fakes = '41001=explorer'; Expect = 'OVERRIDE' }
+    @{ Id = 'T12k'; Lock = @{ HOST = $me; PID = 41001 };                          Fakes = '41001=explorer'; Expect = 'REPORT:lock-owner-alive' }
+    @{ Id = 'T13a'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = 41001 };     Fail = 'id';              Expect = 'REPORT:lock-check-failed' }
+    @{ Id = 'T13b'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = $deadPid };  Hold = $true;             Expect = 'REPORT:lock-unreadable' }
+    @{ Id = 'T13c'; Lock = @{ HOST = $me; PROGRAM = 'viewer'; PID = 41001 };      Fakes = '41001=explorer'; Expect = 'REPORT:lock-owner-alive' }
+    # Overriding a lock leaves its .lck as it was, so another running Allegro
+    # may hold this board although the PID in the .lck is gone.
+    @{ Id = 'T13d'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = $deadPid };  OwnPid = 41005; Fakes = '41005=allegro,41009=allegro'; Expect = 'REPORT:other-allegro-running' }
+    @{ Id = 'T13e'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = $deadPid };  OwnPid = 41005; Fakes = '41005=allegro'; Fail = 'list'; Expect = 'REPORT:other-allegro-running' }
+    @{ Id = 'T13f'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = $deadPid };  OwnPid = 41005; Fakes = '41005=allegro,41010=explorer'; Expect = 'OVERRIDE' }
+    @{ Id = 'T13g'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = 41010 };     OwnPid = 41005; Fakes = '41005=allegro,41009=apd,41010=explorer'; Expect = 'REPORT:other-allegro-running' }
+    # A process whose name could not be read is not a reused PID.
+    @{ Id = 'T13i'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = 41001 };     Fakes = '41001=';         Expect = 'REPORT:lock-owner-alive' }
+    # Without -AllegroPid (this test hook only) there is no "other" Allegro.
+    @{ Id = 'T13h'; Lock = @{ HOST = $me; PROGRAM = 'allegro'; PID = $deadPid };  Fakes = '41009=allegro'; Expect = 'OVERRIDE' }
 )
 
 function Invoke-TitleCheck([string]$title, [string]$name) {
@@ -354,8 +429,12 @@ function Invoke-Standin($c) {
     }
 }
 
+if ($Only) {
+    $cases, $titles, $matches9, $natives, $ocrClasses, $shadowed, $standins = foreach ($group in
+        $cases, $titles, $matches9, $natives, $ocrClasses, $shadowed, $standins) { , @($group | Where-Object { $_.Id -match $Only }) }
+}
 $pass = 0
-$total = $cases.Count + $titles.Count + $matches9.Count + $natives.Count + $ocrClasses.Count + $standins.Count
+$total = $cases.Count + $titles.Count + $matches9.Count + $natives.Count + $ocrClasses.Count + $shadowed.Count + $standins.Count
 try {
     foreach ($c in $cases) {
         $board = Join-Path $dir ($c.Id + '.brd')
@@ -379,6 +458,12 @@ try {
         $got = Invoke-OcrClassMatch $c.Text $c.Class
         if ($got -eq $c.Expect) { $pass++; "PASS $($c.Id) $got" } else { "FAIL $($c.Id) expected $($c.Expect) got '$got'" }
     }
+    foreach ($c in $shadowed) {
+        $board = Join-Path $dir ($c.Id + '.brd')
+        Write-Lock $board $c.Lock
+        $got = Invoke-ShadowedDecision $c $board
+        if ($got -eq $c.Expect) { $pass++; "PASS $($c.Id) $got" } else { "FAIL $($c.Id) expected $($c.Expect) got '$got'" }
+    }
     foreach ($c in $standins) {
         $why = Invoke-Standin $c
         if (-not $why) { $pass++; "PASS $($c.Id) $($c.Expect)" } else { "FAIL $($c.Id) expected $($c.Expect): $why" }
@@ -387,4 +472,4 @@ try {
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 }
 "$pass/$total passed (self=$selfName pid=$PID, dead pid=$deadPid)"
-if ($pass -eq $total) { exit 0 } else { exit 1 }
+if ($total -gt 0 -and $pass -eq $total) { exit 0 } else { exit 1 }

@@ -6,7 +6,8 @@ dialogs and answer the three whose answer is already decided.
       -AllegroPid <pid> -DesignPath <board.brd> [-DesignName <name>] [-TimeoutSec 240]
 
   powershell -NoProfile -ExecutionPolicy Bypass -File allegro_dialog_watch.ps1 `
-      -LockDecisionOnly -DesignPath <board.brd>      # test hook, no GUI, no OCR
+      -LockDecisionOnly -DesignPath <board.brd> [-AllegroPid <pid>]
+      # test hook, no GUI, no OCR
 
   powershell -NoProfile -ExecutionPolicy Bypass -File allegro_dialog_watch.ps1 `
       -TitleReadyOnly -Title <title> [-DesignName <name>]   # test hook
@@ -60,11 +61,19 @@ Rules
   "being edited by ... override the lock"  -> Yes, ONLY for a stale local lock
       Get-LockDecision reads <DesignPath>.lck (KEY=VALUE lines written by
       Allegro: DATE, USER, HOST, PROGRAM, PID) and returns OVERRIDE only when
-      HOST equals this computer's name and no process with that PID and the
-      PROGRAM name is running. A PID reused by another program counts as
-      stale. Anything else - no -DesignPath, no .lck, no HOST/PID, another
-      host, owner still running - is REPORT: the dialog is printed and left
-      open, because the board may really be open elsewhere.
+      HOST equals this computer's name, the owner is known to be gone, and no
+      Allegro other than -AllegroPid is running. Gone means that no process
+      has that PID, or that a program outside the Allegro family (allegro,
+      apd, cdnsip, sip*) has reused it. APD runs as allegro.exe but writes
+      PROGRAM=apd, so names are compared as a family, not one to one. The
+      other-Allegro check is there because overriding a lock leaves the .lck
+      as it was: a board whose .lck names a dead PID may still be open.
+      Anything else - no -DesignPath, no .lck or one that cannot be read, no
+      HOST or usable PID, another host, owner still running, a process query
+      that failed - is REPORT: the dialog is printed and left open, because
+      the board may really be open elsewhere. The .lck read is the one of
+      -DesignPath; the file name in the dialog is not compared with it,
+      because OCR misreads names.
   "design created using release ... will be updated"  -> Yes
       Opening a board saved by an older release. Nothing changes on disk
       until a save; after a save, the older release can no longer open it.
@@ -202,22 +211,48 @@ function Find-OcrRule([string] $Class, [string] $Text, [string[]] $Words) {
     return Find-Rule $Text $Words
 }
 
+# True for a program or process name (with or without .exe) of a tool that
+# writes Allegro lock files. APD is allegro.exe -apd.
+function Test-AllegroFamily([string] $Name) {
+    return $Name -match '^\s*(allegro|apd|cdnsip|sip.*?)(\.exe)?\s*$'
+}
+
+# OVERRIDE only when the lock's owner is known to be gone; whatever cannot be
+# determined is a REPORT. Uses $AllegroPid itself, so the main loop and
+# -LockDecisionOnly cannot differ in what they pass.
 function Get-LockDecision([string] $Path) {
     if (-not $Path) { return 'REPORT:no-design-path' }
     $lck = "$Path.lck"
     if (-not (Test-Path -LiteralPath $lck -PathType Leaf)) { return 'REPORT:no-lock-file' }
+    try { $lines = [System.IO.File]::ReadAllLines($lck) } catch { return 'REPORT:lock-unreadable' }
     $fields = @{}
-    foreach ($line in [System.IO.File]::ReadAllLines($lck)) {
+    foreach ($line in $lines) {
         if ($line -match '^\s*([A-Za-z_]+)\s*=\s*(.*?)\s*$') { $fields[$Matches[1].ToUpper()] = $Matches[2] }
     }
-    if (-not $fields['HOST'] -or -not $fields['PID']) { return 'REPORT:incomplete-lock' }
+    # Digits only: TryParse alone takes -1 and +5, and PID 0 is the idle process.
     $lockPid = 0
-    if (-not [int]::TryParse($fields['PID'], [ref] $lockPid)) { return 'REPORT:incomplete-lock' }
+    if (-not $fields['HOST'] -or $fields['PID'] -notmatch '^[0-9]+$' -or
+        -not [int]::TryParse($fields['PID'], [ref] $lockPid) -or $lockPid -eq 0) { return 'REPORT:incomplete-lock' }
     if ($fields['HOST'] -ine $env:COMPUTERNAME) { return 'REPORT:other-host' }
-    $proc = Get-Process -Id $lockPid -ErrorAction SilentlyContinue
-    # Without PROGRAM, any live process on that PID keeps the lock (conservative).
-    if ($proc -and (-not $fields['PROGRAM'] -or $proc.ProcessName -ieq $fields['PROGRAM'])) {
-        return 'REPORT:lock-owner-alive'
+
+    # "No such process" is the only error that means the owner is gone.
+    $gone = $false
+    try { $owner = Get-Process -Id $lockPid -ErrorAction Stop }
+    catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoProcessFoundForGivenId*') { return 'REPORT:lock-check-failed' }
+        $gone = $true
+    }
+    if (-not $gone) {
+        # A live PID is a reused one only when the lock names a program of the
+        # Allegro family and the process has a name that is not one.
+        if (-not (Test-AllegroFamily $fields['PROGRAM']) -or -not $owner.ProcessName -or
+            (Test-AllegroFamily $owner.ProcessName)) { return 'REPORT:lock-owner-alive' }
+    }
+
+    if ($AllegroPid -gt 0) {
+        try { $others = @(Get-Process -ErrorAction Stop | Where-Object { $_.Id -ne $AllegroPid -and (Test-AllegroFamily $_.ProcessName) }) }
+        catch { return 'REPORT:other-allegro-running' }
+        if ($others.Count -gt 0) { return 'REPORT:other-allegro-running' }
     }
     return 'OVERRIDE'
 }

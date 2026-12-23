@@ -20,7 +20,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\allegro_dialog_watch.p
 | `-DesignPath` | 開啟的板子路徑。鎖檔規則要讀旁邊的 `<板子>.lck`；**沒給就一律不覆寫鎖** |
 | `-DesignName` | 主視窗標題出現這個字串就算開好，逐字比對、不分大小寫，板名裡的 `[`、`]`、`*`、`?` 不當萬用字元；省略時，標題含 `: ` 即視為開好 |
 | `-TimeoutSec` | 最長等待秒數，預設 240 |
-| `-LockDecisionOnly` | 測試用：不看視窗、不做 OCR，只印出鎖檔判定結果 |
+| `-LockDecisionOnly` | 測試用：不看視窗、不做 OCR，只印出鎖檔判定結果。加上 `-AllegroPid` 時，判定和實際監看完全相同；沒加就不檢查有沒有別的 Allegro 在跑 |
 | `-TitleReadyOnly -Title <標題>` | 測試用：只印出這個標題配上 `-DesignName` 算不算開好（`True`／`False`） |
 | `-RuleMatchOnly -OcrText <OCR 文字>` | 測試用：不看視窗、不做 OCR，只印出這段對話框文字會對到哪條規則（規則名稱，沒對到就印 `NONE`）；文字以空白切成字，當作 OCR 讀到的字 |
 | `-RuleMatchOnly -OcrText <OCR 文字> -OcrWindowClass <class>` | 測試用：同上，但當作從這個 class 的視窗用 OCR 讀到的文字判斷。class 是 `#32770` 時一律印 `NONE`，因為改用 OCR 讀的 `#32770` 只回報（見下方「`#32770` 對話框只套用 SPMHDB-212」）。主迴圈用的是同一個判斷（`Find-OcrRule`）。不能和 `-NativeButtons`、`-NativeControls` 一起用 |
@@ -63,10 +63,11 @@ PROGRAM=allegro
 PID=<十進位 PID>
 ```
 
-腳本的 `Get-LockDecision` 逐行解析 `KEY=VALUE`。只有同時符合以下兩點才回傳 `OVERRIDE` 並按 Yes：
+腳本的 `Get-LockDecision` 逐行解析 `KEY=VALUE`。只有同時符合以下三點才回傳 `OVERRIDE` 並按 Yes：
 
 1. `HOST` 等於本機電腦名（不分大小寫）。
-2. 系統中沒有「PID 等於 `PID`、行程名稱等於 `PROGRAM`」的行程。PID 被別的程式重用時仍算殘留；鎖檔沒有 `PROGRAM` 時，該 PID 上只要有行程活著就不覆寫。
+2. 確定上鎖的程式已經不在：系統明確回答沒有這個 PID，或這個 PID 已經被 Allegro 家族以外的程式重用。Allegro 家族指 `allegro`、`apd`、`cdnsip` 與 `sip` 開頭的名稱，比對時去掉結尾的 `.exe`、不分大小寫。
+3. 除了 `-AllegroPid` 指定的那一個，這台電腦沒有別的 Allegro 家族行程在跑。
 
 其他情況一律只回報，對話框保持原狀：
 
@@ -74,13 +75,20 @@ PID=<十進位 PID>
 |---|---|
 | `REPORT:no-design-path` | 沒給 `-DesignPath` |
 | `REPORT:no-lock-file` | 找不到 `.lck` |
-| `REPORT:incomplete-lock` | 沒有 `HOST` 或 `PID`，或 `PID` 不是數字 |
+| `REPORT:lock-unreadable` | `.lck` 存在但讀不到，例如被別的程式獨占開著 |
+| `REPORT:incomplete-lock` | 沒有 `HOST` 或 `PID`，或 `PID` 不是大於 0 的十進位整數（`-1`、`+5`、`0`、超出 int 範圍都算） |
 | `REPORT:other-host` | 鎖在別台機器 |
-| `REPORT:lock-owner-alive` | 本機上鎖的主人還在跑，而且行程名稱和 `PROGRAM` 相同（APD 的例外見下方） |
+| `REPORT:lock-check-failed` | 查這個 PID 時出錯，而且錯誤不是「查無行程」 |
+| `REPORT:lock-owner-alive` | 這個 PID 有行程在跑，而且無法確定它和鎖無關：行程屬於 Allegro 家族，或鎖檔沒有 `PROGRAM`、`PROGRAM` 不是 Allegro 家族的名稱 |
+| `REPORT:other-allegro-running` | 還有別的 Allegro 家族行程在跑，或查不出來有沒有 |
 
 這樣設計是因為「一律 Yes」分不出兩種情況：一種是被砍掉的 Allegro 留下的鎖，另一種是別人正在編輯同一片板子。後者按 Yes 就會變成兩邊同時修改。
 
-**APD 的鎖檔會被判成殘留。** APD 實際上是 `allegro.exe -apd` 在跑，headless 實測它寫的鎖檔是 `PROGRAM=apd`（GUI 推論相同），和行程名稱 `allegro` 對不上，所以就算上鎖的 APD 還開著，判定也會是 `OVERRIDE`。SiP 這類行程名稱和 `PROGRAM` 不同的產品可能也一樣（推論）。同一台電腦上可能有這些產品開著同一個設計時，不要給 `-DesignPath`，鎖檔對話框就只回報、不會按。
+**為什麼整個家族一起比。** APD 實際上是 `allegro.exe -apd` 在跑，headless 實測它寫的鎖檔是 `PROGRAM=apd`（GUI 推論相同），和行程名稱 `allegro` 對不上。2026-12-23 以前的版本要求兩個名稱相同，上鎖的 APD 還開著也會被判成殘留。SiP 這類產品的行程名稱與 `PROGRAM` 沒有實測過，所以寧可多回報。
+
+**為什麼別的 Allegro 在跑時不覆寫。** 透過對話框覆寫鎖之後，`.lck` 的內容不會改寫成新的 PID（下方 L4、L6）。這時正在編輯的 Allegro 握著的是一份看起來過期的鎖，從鎖檔看不出板子還開著。代價是同時開著別的 Allegro 時，鎖檔對話框一律留給人按。
+
+**對話框上的檔名沒有核對。** 判定讀的是 `-DesignPath` 旁邊的 `.lck`，不會拿對話框上的檔名來比，因為 OCR 會讀錯字，正常情況也可能對不上。`-DesignPath` 要給實際開啟的那塊板子。
 
 **Allegro 17.4 什麼時候會跳這個對話框，實測結果並不一致：**
 
@@ -92,7 +100,7 @@ PID=<十進位 PID>
 | 2026-09-17（下方 L5） | HOST 是本機；PID 屬於 L4 用的 PowerShell，約 3 小時前已結束（啟動時沒有查這個 PID） | **沒有**跳對話框，Allegro 直接把鎖改寫成自己的 PID |
 | 2026-09-17（下方 L6） | HOST 是本機；PID 屬於 L5 那個被 Stop-Process 結束的 Allegro，約 2 分鐘前結束；啟動後約 1 分鐘查這個 PID，沒有任何行程 | **有**跳對話框 |
 
-原因沒有查明。原本推測「Allegro 只在 PID 對應的行程還存在時才詢問」，但 L6 在 PID 已查無行程時仍然跳了對話框，這個推測站不住；由另一個正在執行的 Allegro 持有鎖的情況也沒有測。所以腳本不假設 Allegro 的行為，兩種殘留鎖（PID 不存在、PID 被重用）都判定為可以覆寫。
+原因沒有查明。原本推測「Allegro 只在 PID 對應的行程還存在時才詢問」，但 L6 在 PID 已查無行程時仍然跳了對話框，這個推測站不住；由另一個正在執行的 Allegro 持有鎖的情況也沒有測。所以腳本不假設 Allegro 的行為，兩種殘留鎖（PID 不存在、PID 被 Allegro 家族以外的程式重用）都判定為可以覆寫。
 
 ### 舊版板子升級：按 Yes
 
@@ -164,7 +172,7 @@ PID=<十進位 PID>
 
 ### 離線：`tools/test_allegro_dialog_watch.ps1`
 
-T1–T7 在暫存資料夾寫假的 `.lck`，以 `-LockDecisionOnly` 呼叫腳本；T8 以 `-TitleReadyOnly` 檢查標題比對；T9 以 `-RuleMatchOnly -OcrText` 檢查對話框文字會對到哪條規則（印出規則名稱，沒有對到就印 `NONE`）；T10 再加上 `-NativeButtons`，當作 `#32770` 對話框判斷，T10m–T10r 另外用 `-NativeControls` 列出按鈕以外的控制項；T11 以 `-OcrWindowClass` 指定文字是從哪種 class 的視窗用 OCR 讀到的。N1–N4 不用 Allegro，而是讓整支監看腳本對著一個替身行程跑：替身是另開的 `powershell.exe`，先開一個標題為 `Allegro PCB Designer` 的大視窗，再開一個屬於它的真正 Win32 MessageBox（`#32770`）；`-AllegroPid` 給替身的 pid。MessageBox 關掉後替身把標題改成含 `standin.brd`，監看腳本就以 `READY` 結束。N5–N10 在 MessageBox 開著時由替身自己改動它：N5–N7 改按鈕（停用、改成核取方塊樣式、加一顆隱藏的按鈕），N8–N10 加一個看得見的控制項（下拉選單、唯讀 `Edit`、可編輯 `Edit`），確認改動生效後才讓監看腳本開始，用來測監看腳本自己讀樣式、啟用狀態、可見性與其他控制項的那段程式。N11–N13 讓替身攔下 MessageBox 收到的 `WM_COMMAND`，按了也不會關：N11 一直開著，N12 的逾時只夠按 1 到 2 次，N13 在第 2 次按鍵時把 MessageBox 藏起來 3 秒再顯示（同一個 handle）。N1–N13 會在螢幕上跳出 MessageBox 並搶走鍵盤焦點，N13 約 30 秒（等到逾時），其他每個最多約 15 秒，執行期間別按 Enter 或空白鍵（N11–N13 不受影響，按鍵送出的 `WM_COMMAND` 一樣被攔下）。
+T1–T7 在暫存資料夾寫假的 `.lck`，以 `-LockDecisionOnly` 呼叫腳本；T8 以 `-TitleReadyOnly` 檢查標題比對；T9 以 `-RuleMatchOnly -OcrText` 檢查對話框文字會對到哪條規則（印出規則名稱，沒有對到就印 `NONE`）；T10 再加上 `-NativeButtons`，當作 `#32770` 對話框判斷，T10m–T10r 另外用 `-NativeControls` 列出按鈕以外的控制項；T11 以 `-OcrWindowClass` 指定文字是從哪種 class 的視窗用 OCR 讀到的。T12、T13 同樣測鎖檔判定，但用同名函式遮蔽 `Get-Process`，假造指定 PID 與名稱的行程或查詢錯誤，不必真的啟動 Allegro 或 APD。只想跑一部分時加 `-Only <regex>`，例如 `-Only '^T1[23]'`，只跑代號符合的案例。N1–N4 不用 Allegro，而是讓整支監看腳本對著一個替身行程跑：替身是另開的 `powershell.exe`，先開一個標題為 `Allegro PCB Designer` 的大視窗，再開一個屬於它的真正 Win32 MessageBox（`#32770`）；`-AllegroPid` 給替身的 pid。MessageBox 關掉後替身把標題改成含 `standin.brd`，監看腳本就以 `READY` 結束。N5–N10 在 MessageBox 開著時由替身自己改動它：N5–N7 改按鈕（停用、改成核取方塊樣式、加一顆隱藏的按鈕），N8–N10 加一個看得見的控制項（下拉選單、唯讀 `Edit`、可編輯 `Edit`），確認改動生效後才讓監看腳本開始，用來測監看腳本自己讀樣式、啟用狀態、可見性與其他控制項的那段程式。N11–N13 讓替身攔下 MessageBox 收到的 `WM_COMMAND`，按了也不會關：N11 一直開著，N12 的逾時只夠按 1 到 2 次，N13 在第 2 次按鍵時把 MessageBox 藏起來 3 秒再顯示（同一個 handle）。N1–N13 會在螢幕上跳出 MessageBox 並搶走鍵盤焦點，N13 約 30 秒（等到逾時），其他每個最多約 15 秒，執行期間別按 Enter 或空白鍵（N11–N13 不受影響，按鍵送出的 `WM_COMMAND` 一樣被攔下）。
 
 | 案例 | 鎖檔內容 | 結果 |
 |---|---|---|
@@ -219,6 +227,31 @@ T10 的文字除了另外註明的，都是 17.2 的 SPMHDB-212 文字。
 | T10q | 同 T10m，控制項多一個唯讀的 `Edit`（`Edit:readonly`） | `product tier notice` |
 | T10r | 同 T10m，控制項多一個唯讀的 `RichEdit20W` | `NONE` |
 
+T12、T13 的假行程：41001 是上鎖的程式，41005 是監看中的 Allegro（以 `-AllegroPid` 給），41009、41010 是其他行程。沒列出 `PROGRAM` 的都是 `allegro`，`HOST` 都是本機。「不存在」是查無行程的 PID。
+
+| 案例 | 鎖檔與行程 | 結果 |
+|---|---|---|
+| T12a | `PROGRAM=apd`，PID 是活著的 `allegro` | `REPORT:lock-owner-alive` |
+| T12b | `PROGRAM=allegro.exe`，PID 是活著的 `allegro` | `REPORT:lock-owner-alive` |
+| T12c | `PROGRAM=Allegro.EXE`，PID 是活著的 `ALLEGRO` | `REPORT:lock-owner-alive` |
+| T12d | `PID=-1` | `REPORT:incomplete-lock` |
+| T12e | `PID=0` | `REPORT:incomplete-lock` |
+| T12f | `PID=+<不存在的 PID>` | `REPORT:incomplete-lock` |
+| T12g | `PID=99999999999`（超出 int） | `REPORT:incomplete-lock` |
+| T12h | PID 是活著的 `apd` | `REPORT:lock-owner-alive` |
+| T12i | `PROGRAM=sip`，PID 是活著的 `cdnsip` | `REPORT:lock-owner-alive` |
+| T12j | `PROGRAM=allegro.exe`，PID 是活著的 `explorer` | `OVERRIDE` |
+| T12k | 沒有 `PROGRAM`，PID 是活著的 `explorer` | `REPORT:lock-owner-alive` |
+| T13a | 查 PID 時回傳存取被拒 | `REPORT:lock-check-failed` |
+| T13b | PID 不存在，但 `.lck` 被獨占開著 | `REPORT:lock-unreadable` |
+| T13c | `PROGRAM=viewer`，PID 是活著的 `explorer` | `REPORT:lock-owner-alive` |
+| T13d | PID 不存在；`-AllegroPid` 以外還有一個 `allegro` | `REPORT:other-allegro-running` |
+| T13e | PID 不存在；列出行程時出錯 | `REPORT:other-allegro-running` |
+| T13f | PID 不存在；除了 `-AllegroPid` 只有 `explorer` | `OVERRIDE` |
+| T13g | PID 是活著的 `explorer`；另外還有一個 `apd` | `REPORT:other-allegro-running` |
+| T13h | PID 不存在、有別的 `allegro`，但沒給 `-AllegroPid` | `OVERRIDE` |
+| T13i | PID 是活著的行程，但讀不到它的名稱 | `REPORT:lock-owner-alive` |
+
 T11 的文字跟 T9 的三案相同，只是當作從指定 class 的視窗用 OCR 讀到。不給 `-OcrWindowClass` 的結果就是 T9f、T9e、T9m 那三列。
 
 | 案例 | 文字 | `-OcrWindowClass` | 結果 |
@@ -253,6 +286,8 @@ N8–N10 替身加上的控制項 id 是 1000。第一次用 4（`IDRETRY`）時
 61／61 通過（2026-10-13，86 秒）。T10m–T10r、T11、N8–N10 是這次新增的。變異測試的做法同上，以下每一種都至少有一案失敗：刪掉 `Find-OcrRule` 裡的 `#32770` 防線（T11a–T11c；之前刪掉這條，46 案照樣全過）、`Get-NativeButton` 不看其他控制項（T10n、T10o、T10p、T10r、N8、N10）、`Read-NativeDialog` 不記錄其他控制項（N8、N10，只有替身測得到）、唯讀判斷忽略 `ES_READONLY`（T10p、N10）、唯讀的 `Edit` 也不放行（T10q、N9）。主迴圈改回直接呼叫 `Find-Rule`、不經 `Find-OcrRule` 時，沒有任何一案失敗：T11 測的是判斷本身，主迴圈有沒有呼叫它，沒有測試涵蓋。
 
 64／64 通過（2026-10-13）。N11–N13 是這次新增的。加上按鍵次數上限之前的版本，N11、N12 會以 exit 2 結束、也沒有 `STUCK`，因此會失敗。變異測試：拿掉逾時前再列一次視窗的檢查（N11–N13 失敗，都變成 exit 2）、視窗消失時不清掉次數（N13 失敗，只按 3 次就 `STUCK`）。按鍵次數的計算與 `STUCK` 在 Qt 路徑上另有一份程式，離線測試做不到 OCR，所以那一份沒有測試涵蓋，N11–N13 只測到 `#32770` 那一份。
+
+84／84 通過（2026-12-23）。T12、T13 是這次新增的，舊版腳本跑這 20 案時有 15 案失敗，其中 14 案把還不能確定的鎖判成 `OVERRIDE`。變異測試：拿掉行程名稱或 `PROGRAM` 的家族比對、PID 的數字與 0 檢查、`.exe` 的處理、「查無行程」以外的錯誤判斷、別的 Allegro 的檢查與它的錯誤處理，每一種都至少有一案失敗。主迴圈和 `-LockDecisionOnly` 呼叫同一個 `Get-LockDecision`，但「真的有另一個 Allegro 在跑時，對話框留著不按」沒有在實機上測過。
 
 ### 實機（2026-09-17）
 
