@@ -4,31 +4,35 @@ Standard library plus ctypes, Windows only. Nothing here knows the request
 format; allegro_eval builds on these to write, serialize, withdraw and
 diagnose requests.
 
+    default_iodir      <USERPROFILE>/.ccbridge/<computer name>, or ""
     client_lock        byte lock on <iodir>/client.lock, serializes clients
     atomic_write       tmp file + os.replace, so a poller never sees half a file
     remove_with_retry  delete with a short retry budget -> removed|absent|held
     holders            which processes hold a file (Restart Manager, read-only)
     read_state         parse poller.state strictly
+    read_owner         owner.lock: the owner's token and who holds the file
     running_allegro    pid / path / start time of every local allegro.exe
     load_client_state, save_client_state   client.state.json
     sweep_tmp          remove this protocol's stale client tmp files
 
-Trust boundary: every file this module reads lives in an IO directory that
-any local account can write (C:\\SPB_Data\\ccbridge* inherits
-Authenticated Users:(M)). Values read from those files are therefore parsed
-strictly (fixed patterns, enumerated reasons, capped lengths) and anything
-quoted back to a caller is labelled unverified. They feed diagnostics only and
-are never executed.
+Trust boundary: whoever can write the IO directory can run SKILL in the user's
+Allegro. The default directory is inside the user's own profile, which other
+ordinary accounts cannot write; --iodir may name a directory with wider
+permissions, and any program of the same user can write either one. Values
+read from those files are therefore parsed strictly (fixed patterns,
+enumerated reasons, capped lengths) and anything quoted back to a caller is
+labelled unverified. They feed diagnostics only and are never executed.
 
 Line ends: SKILL's outfile ports write CR LF on Windows (measured on 17.4), so
 every SKILL-written file is read through read_skill_text, which turns CR LF
 into LF before anything parses it.
 
 Test safety: with CCBRIDGE_TEST=1 in the environment every function that
-takes a path raises LiveDirRefused for anything under C:\\SPB_Data, so an
-offline test run cannot touch the live bridge. Production never sets it. The
-guard also recognises the \\\\?\\ and \\\\.\\ prefixed forms and loopback UNC
-paths to an admin share of this machine (\\\\localhost\\c$\\..., \\\\127.0.0.1\\c$\\...,
+takes a path raises LiveDirRefused for anything under C:\\SPB_Data or under the
+<USERPROFILE>\\.ccbridge tree this module saw when it was loaded, so an offline
+test run cannot touch the live bridge. Production never sets it. The guard
+also recognises the \\\\?\\ and \\\\.\\ prefixed forms and loopback UNC paths to an
+admin share of this machine (\\\\localhost\\c$\\..., \\\\127.0.0.1\\c$\\...,
 \\\\::1\\c$\\..., \\\\<computername>\\c$\\...). It does NOT recognise a mapped drive
 letter that points back at this machine: that needs a network query per call
 and is left to the tests' own rule that every IO directory is a fresh
@@ -51,9 +55,11 @@ import threading
 import time
 
 LOCK_NAME = "client.lock"
+OWNER_LOCK = "owner.lock"     # held open by the one Allegro that runs requests
 STATE_JSON = "client.state.json"
 LOCK_OFFSET = 0x100000        # the locked byte; the holder text lives at 0
 HOLDER_READ_CAP = 256
+OWNER_READ_CAP = 256
 STATE_READ_CAP = 8192
 STATE_JSON_CAP = 65536
 RETRY_STEP = 0.05
@@ -84,7 +90,7 @@ _HOLDER_RE = re.compile(r"^pid=(\d{1,10}) since=(\d{1,12}) prog=([A-Za-z0-9._ -]
 
 
 class LiveDirRefused(RuntimeError):
-    """CCBRIDGE_TEST=1 and a path under C:\\SPB_Data was passed in."""
+    """CCBRIDGE_TEST=1 and a path under one of LIVE_ROOTS was passed in."""
 
 
 class LockBusy(Exception):
@@ -113,7 +119,63 @@ class WriteRefused(Exception):
         self.holders = holders
 
 
+# --------------------------------------------------------- default IO directory
+
+# A bare drive root does not count: a folder made there inherits write access
+# for other accounts. ccBridgeDefaultDir in ccbridge.il applies the same rule.
+_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]+[^\\/]")
+
+
+def _profile_root() -> str:
+    """<USERPROFILE>\\.ccbridge, or "" when USERPROFILE does not name a folder on a drive.
+
+    Judged from the variable alone, whether or not the folder exists: the test
+    guard below must cover the live directory either way.
+    """
+    profile = os.environ.get("USERPROFILE", "")
+    if not _DRIVE_PATH_RE.match(profile):
+        return ""
+    return os.path.normpath(os.path.join(profile, ".ccbridge"))
+
+
+def _computer_name() -> str:
+    """This machine's NetBIOS name, "" on failure.
+
+    Asked from Windows rather than read from COMPUTERNAME: an MCP host may
+    start the server with a reduced environment that lacks the variable.
+    """
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        size = ctypes.c_uint32(len(buf))
+        if ctypes.WinDLL("kernel32").GetComputerNameW(buf, ctypes.byref(size)):
+            return buf.value
+    except (AttributeError, OSError):
+        pass
+    return ""
+
+
+def default_iodir() -> str:
+    """<USERPROFILE>/.ccbridge/<computer name>, the same path ccbridge.il builds.
+
+    "" when either part is unusable: USERPROFILE must name a folder that exists,
+    and not a drive root. Callers must treat "" as "no directory": joined with
+    a file name it would mean the current directory. The computer name keeps a
+    roaming profile from carrying one machine's enable marker to another.
+
+    Ask before anything starts powershell.exe, which creates a missing profile
+    folder by itself; allegro_eval asks once, at import.
+    """
+    root, name = _profile_root(), _computer_name()
+    if not root or not name or not os.path.isdir(os.path.dirname(root)):
+        return ""
+    return os.path.join(root, name)
+
+
 # --------------------------------------------------------------------- guard
+
+# Fixed when the module is loaded, so a test that patches USERPROFILE cannot
+# move the guard away from the real directory.
+LIVE_ROOTS = tuple(root for root in (LIVE_ROOT, _profile_root()) if root)
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _ADMIN_SHARE_RE = re.compile(r"^[A-Za-z]\$$")
@@ -161,13 +223,16 @@ def _local_form(path: str) -> str:
 
 
 def _under_live_root(path: str) -> bool:
-    root = os.path.normcase(os.path.abspath(LIVE_ROOT))
     p = os.path.normcase(_local_form(path))
-    return p == root or p.startswith(root.rstrip("\\/") + os.sep)
+    for live in LIVE_ROOTS:
+        root = os.path.normcase(os.path.abspath(live))
+        if p == root or p.startswith(root.rstrip("\\/") + os.sep):
+            return True
+    return False
 
 
 def guard_path(path: str) -> None:
-    """Under CCBRIDGE_TEST=1, refuse any path under C:\\SPB_Data.
+    """Under CCBRIDGE_TEST=1, refuse any path under LIVE_ROOTS.
 
     The path as given and its absolute form are checked first, so a test that
     passes a live path on purpose raises without any disk access; the realpath
@@ -612,6 +677,24 @@ def read_state(path: str, banner: str) -> dict | None:
     return None
 
 
+def read_owner(iodir: str) -> dict | None:
+    """{token, holders} of owner.lock, or None when there is no such file.
+
+    The Allegro that owns the directory keeps the file open, so the holders
+    are the evidence; the token is only what the file says, "" unless it is
+    exactly <digits>-<digits>. The file is closed again at once: an Allegro
+    that is starting must be able to delete one left behind.
+    """
+    if not iodir:
+        return None
+    path = os.path.join(iodir, OWNER_LOCK)
+    guard_path(path)
+    if not os.path.lexists(path):
+        return None
+    text = (read_skill_text(path, OWNER_READ_CAP, "ascii") or "").removesuffix("\n")
+    return {"token": text if _TOKEN_RE.fullmatch(text) else "", "holders": holders(path)}
+
+
 # ------------------------------------------------------------ processes
 
 def running_allegro() -> list[dict] | None:
@@ -696,8 +779,10 @@ def load_client_state(iodir: str) -> dict:
 
     A v1_stop note whose time is not a finite number in (0, now + 1 day] is
     treated as absent, and the result carries a one-line "warning" instead.
-    Nothing here raises for bad content.
+    Nothing here raises for bad content. No directory ("") means no state.
     """
+    if not iodir:
+        return {}
     guard_path(iodir)
     try:
         with open(os.path.join(iodir, STATE_JSON), "rb") as fh:

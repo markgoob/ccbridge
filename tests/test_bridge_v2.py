@@ -4,7 +4,7 @@ Run from the repository root:
 
     python -m unittest discover -s tests -v
 
-No Allegro, no sendcmd, no C:\\SPB_Data: every class inherits SafeTestCase
+No Allegro, no sendcmd, no live IO directory: every class inherits SafeTestCase
 (tests/_safety.py). The SKILL side is modelled by tests/fake_allegro.py; the
 real ccbridge.il is checked statically at the end of this file.
 """
@@ -32,7 +32,7 @@ import allegro_eval  # noqa: E402
 import bridge_io  # noqa: E402
 import mcp_server  # noqa: E402
 import req_check  # noqa: E402
-from fake_allegro import FakeAllegro, write_state_file  # noqa: E402
+from fake_allegro import FakeAllegro, Ownership, write_state_file  # noqa: E402
 
 SKILL = os.path.join(ROOT, "skill", "ccbridge.il")
 SEQ_SHAPE = re.compile(r"\b(\d+-[0-9a-f]{8})\b")
@@ -956,8 +956,8 @@ class Lifecycle(FakeCase):
         out = allegro_eval.evaluate("print:hello", iodir=d, send=False, timeout=10)
         self.assertEqual(out["output"].strip(), "hello")
         self.assertEqual(sorted(os.listdir(d)),
-                         ["client.lock", "poller.state", "seq.counter"],
-                         "no req.il, resp.*, run-* or tmp left behind")
+                         ["client.lock", "owner.lock", "poller.state", "seq.counter"],
+                         "no req.il, resp.*, run-*, own-* or tmp left behind")
 
     def test_t8_timeout_is_not_run_with_full_seq(self):
         # Replaces an earlier test that checked the timeout verdict carries the real seq.
@@ -1912,7 +1912,7 @@ class SkillStatic(SkillSource, SafeTestCase):
         # At top level only ccBridgeDir and ccBridgeVersion are
         # assigned outright, by = or setq. Any other top-level form that
         # assigns is an unless( boundp('X) ...) guard for X itself, or the
-        # enable-gated load block, which may set only ccBridgeStaleTime.
+        # enable-gated load block, which may set only ccBridgeMayAcquire.
         top = []
         for form in self.top_forms():
             if form.startswith("defun("):
@@ -1925,8 +1925,8 @@ class SkillStatic(SkillSource, SafeTestCase):
                 self.assertEqual(set(names) - {g.group(1), "ccb2_t"}, set(),
                                  f"a boundp guard for {g.group(1)} assigns others: {form[:80]}")
                 continue
-            if form.startswith("when( isFile(ccBridgePath("):
-                self.assertEqual(set(names), {"ccBridgeStaleTime"}, form[:80])
+            if form.startswith("when( and( ccBridgeDir isFile(ccBridgePath("):
+                self.assertEqual(set(names), {"ccBridgeMayAcquire"}, form[:80])
                 continue
             top.extend(names)
         self.assertEqual(sorted(top), ["ccBridgeDir", "ccBridgeVersion"])
@@ -1950,7 +1950,9 @@ class SkillStatic(SkillSource, SafeTestCase):
 
     TIMER_PATH = ("ccBridgePollBody", "ccBridgePoll2", "ccBridgeIsStale",
                   "ccBridgeSweepGraves", "ccBridgeWriteState", "ccBridgeStateLines",
-                  "ccBridgeGravePath", "ccBridgeTokenp", "ccBridgeBaseInDir", "ccBridgeShow")
+                  "ccBridgeGravePath", "ccBridgeTokenp", "ccBridgeBaseInDir", "ccBridgeShow",
+                  "ccBridgeOwns", "ccBridgeStopTimer", "ccBridgeStateTime", "ccBridgeRetryTick",
+                  "ccBridgeRetryBody", "ccBridgeRetryStop")
 
     def test_seq_validation_stays_out_of_the_timer_path(self):
         self.assertIn('rexMatchp(', self.defun("ccBridgeSafeSeq"))
@@ -1976,32 +1978,44 @@ class SkillStatic(SkillSource, SafeTestCase):
         self.assertEqual(len(re.findall(r"\bccb2_seq\b", self.defun("ccBridgeRespond2"))), 2,
                          "the raw seq is used only to compute ccb2_safe")
 
-    def test_load_time_work_is_inside_the_enable_gate(self):
-        code = self.code()
-        tail = code[code.rindex("axlCmdRegister("):]
-        gate = tail.index("when( isFile(ccBridgePath(  ")
-        for call in ("ccBridgeStartupSweep()", "ccBridgeWatch()", "deleteFile(",
-                     "ccBridgeWriteState("):
-            self.assertGreater(tail.index(call), gate, call)
-        self.assertLess(tail.index("ccBridgeStartupSweep()"), tail.index("ccBridgeWatch()"))
-        self.assertIn("'ccBridgeStaleAny", tail, "sentinel when mtime is unreadable")
-        self.assertNotIn("defun(", tail)
+    LOAD_GATE = 'when( and( ccBridgeDir isFile(ccBridgePath("enable")))'
 
-    def test_r6_arms_regardless_and_exec_keeps_the_stale_gate(self):
-        # ccBridgeWatch() is called inside the enable gate but not
-        # inside the stale-req.il branch, and its condition does not look at
-        # the stale state. Exec and the poll tick both stop at IsStale first.
+    def test_load_time_work_is_inside_the_enable_gate(self):
         src = self.comments_only_blanked()
         tail = src[src.rindex("axlCmdRegister("):]
-        g0, g1 = self.span(tail, tail.index('when( isFile(ccBridgePath("enable"))'))
-        s0, s1 = self.span(tail, tail.index('when( isFile(ccBridgePath("req.il"))'))
+        g0, g1 = self.span(tail, tail.index(self.LOAD_GATE))
+        for call in ("ccBridgeOwn()", "ccBridgeTakeover()", "ccBridgeWatch()",
+                     "ccBridgeRefused()", "ccBridgeRetryStart()"):
+            self.assertEqual(tail.count(call), 1, call)
+            self.assertTrue(g0 < tail.index(call) < g1, call)
+        # Sweep, discard and arm belong to the owner; the other branch only waits.
+        owner = tail.index("if( ccBridgeOwn() then")
+        self.assertLess(owner, tail.index("ccBridgeTakeover()"))
+        self.assertLess(tail.index("ccBridgeTakeover()"), tail.index("ccBridgeWatch()"))
+        refused = tail.rindex("else")
+        self.assertLess(tail.index("ccBridgeWatch()"), refused)
+        self.assertLess(refused, tail.index("ccBridgeRefused()"))
+        self.assertLess(tail.index("ccBridgeRefused()"), tail.index("ccBridgeRetryStart()"))
+        for call in ("deleteFile(", "ccBridgeWriteState(", "ccBridgeStartupSweep(", "defun("):
+            self.assertNotIn(call, tail, "done through the calls above only")
+        self.assertIn("'ccBridgeStaleAny", self.defun("ccBridgeTakeover"),
+                      "sentinel when mtime is unreadable")
+
+    def test_r6_arms_regardless_and_exec_keeps_the_stale_gate(self):
+        # An owner arms whatever became of the stale req.il: the result of
+        # ccBridgeTakeover is not looked at, and neither the load block nor
+        # ccBridgeWatch reads the stale state. Exec and the poll tick both stop
+        # at IsStale first.
+        src = self.comments_only_blanked()
+        tail = src[src.rindex("axlCmdRegister("):]
+        g0, g1 = self.span(tail, tail.index(self.LOAD_GATE))
         watch = tail.index("ccBridgeWatch()")
         self.assertTrue(g0 < watch < g1, "arming must stay inside the enable gate")
-        self.assertTrue(g0 < s0 and s1 < g1)
-        self.assertFalse(s0 < watch < s1, "arming must not depend on the stale branch")
-        line = tail[tail.rfind("\n", 0, watch) + 1:tail.find("\n", watch)]
-        self.assertNotIn("ccBridgeStaleTime", line)
-        self.assertNotIn("ccBridgeIsStale", line)
+        self.assertRegex(tail, r"(?m)^ +ccBridgeTakeover\(\)$")
+        self.assertRegex(self.defun("ccBridgeWatch"), r"(?m)^ +ccBridgeTakeover\(\)$")
+        for body in (tail, self.defun("ccBridgeWatch")):
+            self.assertNotIn("ccBridgeStaleTime", body)
+            self.assertNotIn("ccBridgeIsStale", body)
         exec_ = self.defun("ccBridgeExec")
         self.assertIn("when( ccBridgeIsStale() return(nil))", exec_)
         self.assertLess(exec_.index("ccBridgeIsStale()"), exec_.index("ccBridgeRun()"))
@@ -2248,19 +2262,31 @@ class SkillScopeAndGuard(SkillSource, SafeTestCase):
     def test_delete_sites(self):
         # deleteFile runs only in: the claim's exclusivity guard (its own
         # fresh run path), Bury and the grave sweep (both guarded), the stale
-        # req.il handling (req.il only) and the load-time stale branch.
+        # req.il handling and the takeover by a new owner (req.il only), and
+        # the ownership functions (owner.lock and their own tmp file only).
         code = self.code()
-        allowed = {"ccBridgeClaim", "ccBridgeBury", "ccBridgeSweepGraves", "ccBridgeIsStale"}
+        allowed = {
+            "ccBridgeClaim": {"ccb2_run"}, "ccBridgeBury": {"ccb2_path"},
+            "ccBridgeSweepGraves": {"ccb2_g"}, "ccBridgeIsStale": {"ccb2_req"},
+            "ccBridgeTakeover": {"ccb2_req"}, "ccBridgeOwnAs": {"ccb2_lock"},
+            "ccBridgeRetryBody": {"ccb2_lock"},
+            "ccBridgeOwn": {'ccBridgePath(strcat("owner-" ccb2_tok ".tmp"))'},
+            "ccBridgeRelease": {'ccBridgePath("owner.lock")'},
+        }
+        src = self.comments_only_blanked()
         spans = {n: self.span(code, re.search(r"defun\(\s*" + n + r"\s*\(", code).start())
                  for n in self.defun_names()}
-        tail_start = code.rindex("axlCmdRegister(")
         for m in re.finditer(r"deleteFile\(", code):
             owner = [n for n, (a, b) in spans.items() if a < m.start() < b]
-            if not owner:
-                self.assertGreater(m.start(), tail_start)
-                continue
+            self.assertTrue(owner, "no delete at top level")
             self.assertIn(owner[0], allowed, owner)
-        self.assertIn("deleteFile(ccb2_req)", self.defun("ccBridgeIsStale"))
+            a, b = self.span(code, m.start())
+            self.assertIn(src[a + 1:b], allowed[owner[0]], owner[0])
+        for name in ("ccBridgeIsStale", "ccBridgeTakeover"):
+            self.assertIn('ccb2_req = ccBridgePath("req.il")', self.defun_raw(name))
+            self.assertIn("deleteFile(ccb2_req)", self.defun(name))
+        for name in ("ccBridgeOwnAs", "ccBridgeRetryBody"):
+            self.assertIn('ccb2_lock = ccBridgePath("owner.lock")', self.defun_raw(name))
 
 
 # ============================================================ busy and last_error
@@ -2560,6 +2586,61 @@ class LiveHarnessRefuses(SafeTestCase):
     def test_refuses_an_unsafe_drawing_name(self):
         self.assertEqual(self.run_main(["--live", "--pid", "5", "--drawing", 'x") t("']), 2)
 
+    L3 = ["--live", "--pid", "5", "--drawing", "b", "--phase", "l3"]
+
+    def test_l3_refuses_without_a_second_pid(self):
+        with mock.patch.dict(os.environ, {"CCBRIDGE_TEST": "0"}):
+            for argv in (self.L3, self.L3 + ["--pid2", "5"], self.L3[:-2] + ["--steps", "L16"]):
+                with self.subTest(argv):
+                    self.assertEqual(self.run_main(argv), 2)
+        self.assertEqual(self.run_main(self.L3 + ["--pid2", "6"]), 2, "the test switch is on")
+
+    def test_l3_gate_wants_exactly_the_processes_and_owner_of_the_step(self):
+        import argparse
+        args = argparse.Namespace(pid=5, pid2=6, drawing="b.brd", iodir=self.make_iodir(),
+                                  send=False)
+        cases = [("L15", [5, 6], [5], True), ("L15", [5], [5], False),
+                 ("L15", [5, 6, 7], [5], False), ("L15", [5, 6], [6], False),
+                 ("L16", [5, 6], [], False), ("L17", [6], [6], True),
+                 ("L17", [5, 6], [6], False), ("L17", [7], [7], False),
+                 ("L4", [5], [], True), ("L4", [5, 6], [5], False)]
+        for step, running, owner, allowed in cases:
+            with self.subTest(step=step, running=running, owner=owner), \
+                    mock.patch.dict(os.environ, {"CCBRIDGE_TEST": "0"}), \
+                    mock.patch.object(bridge_io, "running_allegro",
+                                      lambda: [{"pid": p} for p in running]), \
+                    mock.patch.object(self.live, "owner_pids", lambda _d: owner), \
+                    mock.patch.object(self.live, "count_processes", lambda _n: 0), \
+                    mock.patch.object(self.live, "probe_drawing", lambda *a: "C:/x/b.brd"):
+                if allowed:
+                    self.live.r0_gate(args, step)
+                else:
+                    with self.assertRaises(self.live.Refused):
+                        self.live.r0_gate(args, step)
+
+    def test_l_design_step_judges_the_counter(self):
+        import argparse
+        self.assertIn("L-design", self.live.PHASES["l2"])
+        live = self.live.Live(argparse.Namespace(iodir=self.make_iodir(), skill="x.il",
+                                                 send=False, drawing="Board_A.brd"))
+        opened = "C:/x/Board_A.brd"
+
+        def session(checks: bool):
+            box = {"n": 0}
+
+            def evaluate(code, design=None, **kw):
+                if checks and design is not None and design.replace("\\", "/").lower() not in (
+                        "board_a.brd", opened.lower()):
+                    raise allegro_eval.BridgeError(f'NOT RUN: the open design is "{opened}"')
+                box["n"] = 0 if code.endswith("ccbT_n = 0") else box["n"] + ("plus" in code)
+                return {"status": "ok", "result": str(box["n"]), "warnings": []}
+            return evaluate
+        with mock.patch("sys.stdout"), \
+                mock.patch.object(self.live, "probe_drawing", lambda *a: opened):
+            for checks in (True, False):
+                with mock.patch.object(allegro_eval, "evaluate", session(checks)):
+                    self.assertEqual(live.step_Ldesign(), checks)
+
     def test_every_request_carries_the_drawing_guard(self):
         # axlGetDrawingName() returns the full path (seen live in phase l1), so the
         # guard compares only its file name.
@@ -2607,6 +2688,967 @@ class LiveHarnessRefuses(SafeTestCase):
         for name in ("_run", "_out", "ccb2_run", "ccb2_out"):
             self.assertRegex(sent[0], name + r' = "[^"]*/ccbT-canary-[0-9a-f]{8}\.txt"')
         self.assertEqual([n for n in os.listdir(d) if n.startswith("ccbT-canary")], [])
+
+
+# ============================================================ per-user IO directory
+
+def same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+BAD_PROFILES = (None, "", "profile", r"\profile", "/profile", "C:", "C:profile",
+                r"\\server\share\profile", r"%SystemDrive%\profile",
+                *("C:" + root for root in ("\\", "/", "\\\\", "/\\/")))
+
+
+class DefaultIoDir(FakeCase):
+
+    def patch_env(self, **values) -> None:
+        p = mock.patch.dict(os.environ)
+        p.start()
+        self.addCleanup(p.stop)
+        for name, value in values.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
+
+    def empty_cwd(self) -> str:
+        """Move into a fresh directory, so a CWD-relative write shows up there."""
+        d = self.make_iodir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(d)
+        return d
+
+    def not_sent(self, **kw) -> str:
+        with self.assertRaises(allegro_eval.BridgeError) as cm:
+            allegro_eval.evaluate("t", send=False, timeout=0.2, **kw)
+        text = str(cm.exception)
+        self.assertTrue(text.startswith("NOT SENT:"), text)
+        return text
+
+    def test_default_is_per_user_and_per_machine(self):
+        profile = os.environ["USERPROFILE"]
+        self.assertTrue(same_path(os.path.dirname(os.path.dirname(allegro_eval.IO_DIR)), profile),
+                        allegro_eval.IO_DIR)
+        self.assertEqual(os.path.basename(os.path.dirname(allegro_eval.IO_DIR)), ".ccbridge")
+        self.assertEqual(os.path.basename(allegro_eval.IO_DIR).lower(),
+                         os.environ["COMPUTERNAME"].lower())
+        self.assertFalse(allegro_eval.IO_DIR.lower().startswith(r"c:\spb_data"))
+        # The name comes from Windows, not from a variable a host may have dropped.
+        self.patch_env(COMPUTERNAME=None)
+        self.assertEqual(bridge_io.default_iodir(), allegro_eval.IO_DIR)
+
+    def test_unusable_profile_or_name_gives_no_directory(self):
+        for bad in BAD_PROFILES:
+            self.patch_env(USERPROFILE=bad)
+            self.assertEqual(bridge_io.default_iodir(), "", repr(bad))
+            self.assertEqual(bridge_io._profile_root(), "", repr(bad))
+        profile = os.path.join(self.make_iodir(), "work a")
+        self.patch_env(USERPROFILE=profile)
+        self.assertEqual(bridge_io.default_iodir(), "", "the folder does not exist")
+        open(profile, "w").close()
+        self.assertEqual(bridge_io.default_iodir(), "", "a file is not a profile")
+        os.remove(profile)
+        os.mkdir(profile)
+        for good in (profile, profile.replace("\\", "/"), profile + "\\"):
+            self.patch_env(USERPROFILE=good)
+            self.assertEqual(os.path.dirname(bridge_io.default_iodir()),
+                             os.path.join(profile, ".ccbridge"))
+        with mock.patch.object(bridge_io, "_computer_name", lambda: ""):
+            self.assertEqual(bridge_io.default_iodir(), "")
+
+    def test_import_without_a_profile_sends_nothing(self):
+        # IO_DIR and evaluate()'s default are fixed at import: a fresh process.
+        cwd = self.make_iodir()
+        code = (f"import sys; sys.path.insert(0, {ROOT!r})\n"
+                "import allegro_eval as ae\n"
+                "print(repr(ae.IO_DIR))\n"
+                "try: ae.evaluate('t', send=False, timeout=0.2)\n"
+                "except ae.BridgeError as exc: print(exc)\n")
+        for bad in (None, "", "profile"):
+            env = {k: v for k, v in os.environ.items() if k.upper() != "USERPROFILE"}
+            env.update({"CCBRIDGE_TEST": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+            if bad is not None:
+                env["USERPROFILE"] = bad
+            out = subprocess.run([sys.executable, "-c", code], cwd=cwd, env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 timeout=60)
+            lines = out.stdout.splitlines()
+            self.assertEqual(lines[:1], ["''"], out.stdout + out.stderr)
+            self.assertTrue(lines[1].startswith("NOT SENT:"), lines)
+            self.assertEqual(os.listdir(cwd), [], repr(bad))
+
+    def test_empty_iodir_is_not_sent_and_writes_nothing(self):
+        cwd = self.empty_cwd()
+        self.assertIn("USERPROFILE", self.not_sent(iodir=""))
+        with mock.patch("sys.stderr") as err:
+            self.assertEqual(allegro_eval.main(["t", "--iodir", "", "--no-send",
+                                                "--timeout", "0.2"]), 2)
+        printed = "".join(str(c.args[0]) for c in err.write.call_args_list if c.args)
+        self.assertIn("NOT SENT:", printed)
+        self.assertEqual(os.listdir(cwd), [])
+
+    def test_missing_profile_folder_is_not_sent_and_not_created(self):
+        cwd = self.empty_cwd()
+        profile = os.path.join(self.make_iodir(), "no_such_user")
+        # The folder was there at import and is gone now.
+        with mock.patch.object(allegro_eval, "IO_DIR", os.path.join(profile, ".ccbridge", "X")):
+            for spelling in (allegro_eval.IO_DIR, allegro_eval.IO_DIR.replace("\\", "/"),
+                             allegro_eval.IO_DIR.upper() + "\\"):
+                self.assertIn("no_such_user", self.not_sent(iodir=spelling))
+        self.assertFalse(os.path.exists(profile), "the bridge must never create a profile folder")
+        self.assertEqual(os.listdir(cwd), [])
+
+    def test_profile_folder_made_by_powershell_later_is_not_used(self):
+        # powershell.exe creates a missing profile folder by itself, and
+        # allegro_status and find_sendcmd start it. The guard is off in the
+        # child, or it would hide the bug; nothing there can start a program,
+        # and every path is under the temp directory.
+        profile = os.path.join(self.make_iodir(), "no_such_user")
+        code = (
+            "import os, sys\n"
+            f"sys.path[:0] = [{ROOT!r}, {os.path.join(ROOT, 'tests')!r}]\n"
+            "import mcp_server as ms, allegro_eval as ae, bridge_io as bio, _safety\n"
+            "ae.subprocess = bio.subprocess = _safety.NoSubprocess()\n"
+            "ae._trigger = lambda *a: ''\n"
+            "ae._wait_response = lambda *a: None\n"
+            "ae.WITHDRAW_LINGER = 0\n"
+            "ms.find_sendcmd = lambda: 'fake.exe'\n"
+            "def powershell():\n"
+            "    os.makedirs(os.path.join(os.environ['USERPROFILE'], 'made_by_ps'), exist_ok=True)\n"
+            "    return []\n"
+            "bio.running_allegro = powershell\n"
+            "print(os.path.join(os.environ['USERPROFILE'], '.ccbridge') in bio.LIVE_ROOTS)\n"
+            "print(ms.tool_status({}))\n"
+            "try: print(ms.tool_eval({'code': 't'}))\n"
+            "except ae.BridgeError as exc: print('EVAL', exc)\n")
+        env = dict(os.environ, USERPROFILE=profile, CCBRIDGE_TEST="0",
+                   PYTHONDONTWRITEBYTECODE="1")
+        out = subprocess.run([sys.executable, "-c", code], cwd=self.make_iodir(), env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        self.assertEqual(os.listdir(profile), ["made_by_ps"], out.stdout + out.stderr)
+        self.assertTrue(out.stdout.startswith("True\n"), "the guard still covers the profile")
+        self.assertIn("IO directory: none -- no IO directory", out.stdout)
+        self.assertIn("bridge: NOT responding -- NOT SENT:", out.stdout)
+        self.assertIn("EVAL NOT SENT:", out.stdout)
+
+    def test_default_directory_is_created_inside_an_existing_profile(self):
+        self.short_linger()
+        profile = self.make_iodir()
+        self.patch_env(USERPROFILE=profile)
+        io_dir = bridge_io.default_iodir()
+        with mock.patch.object(allegro_eval, "IO_DIR", io_dir):
+            for _ in range(2):                       # created, then already there
+                with self.assertRaises(allegro_eval.BridgeError) as cm:
+                    allegro_eval.evaluate("t", iodir=io_dir, send=False, timeout=0.2)
+                self.assertTrue(str(cm.exception).startswith("NOT RUN:"), cm.exception)
+        self.assertEqual(os.listdir(profile), [".ccbridge"])
+        self.assertTrue(os.path.isfile(os.path.join(io_dir, "seq.counter")))
+
+    def test_no_directory_never_means_the_current_directory(self):
+        cwd = self.empty_cwd()
+        write_state_file(cwd, session=self.start_epoch + 5)
+        bridge_io.save_client_state(cwd, {"v1_stop": {
+            "channel": "rw", "seq": "3-0000beef", "time": time.time(), "holders": [],
+            "leftover": "held"}})
+        for name in ("enable", "req.il", "out.tmp", "resp.txt", "resp.done"):
+            with open(name, "w") as fh:
+                fh.write("planted")
+        before = {n: slurp(n) for n in os.listdir(cwd)}
+
+        self.assertNotIn("session", allegro_eval.state_summary(""))
+        self.assertIsNone(allegro_eval.v1_stop_line(""))
+        with mock.patch.object(allegro_eval, "running_allegro_dirs", lambda: []):
+            self.assertFalse(any(allegro_eval.transport_state("").values()))
+        text = allegro_eval.diagnose_timeout("", "9-00000000", False, 5.0, time.time() - 9, "")
+        self.assertIn("no IO directory", text)
+        self.assertNotIn("poller", text)
+        allegro_eval.clear("")
+
+        import indexer
+        import live_v2
+        with mock.patch.object(allegro_eval, "IO_DIR", ""), \
+                mock.patch.object(mcp_server, "find_sendcmd", lambda: "fake.exe"):
+            status = mcp_server.tool_status({})
+            with mock.patch("sys.stderr") as err:
+                self.assertEqual(indexer.main(["--api-index", "--out", "x.json"]), 1)
+        self.assertIn("NOT SENT:", "".join(str(c.args[0]) for c in err.write.call_args_list))
+        self.assertIn("IO directory: none", status)
+        self.assertIn("USERPROFILE", status)
+        self.assertNotIn("present", status)
+        self.assertNotIn("v2 session", status)
+        self.assertNotIn("v1 stop note", status)
+        self.assertIn("NOT SENT:", status)
+        with self.assertRaises(allegro_eval.BridgeError):
+            live_v2.probe_drawing("", False)
+        self.assertEqual({n: slurp(n) for n in os.listdir(cwd)}, before)
+
+    def test_status_names_the_directory_in_use(self):
+        d = self.make_iodir()
+        open(os.path.join(d, "enable"), "w").close()
+        with mock.patch.object(allegro_eval, "IO_DIR", d), \
+                mock.patch.object(mcp_server, "find_sendcmd", lambda: "fake.exe"), \
+                mock.patch.object(mcp_server, "evaluate", lambda *a, **k: {
+                    "result": "t", "warnings": []}):
+            lines = mcp_server.tool_status({}).splitlines()
+        self.assertIn(f"IO directory: {d}", lines)
+        marker = [ln for ln in lines if ln.startswith("enable marker: ")]
+        self.assertTrue(marker[0].startswith("enable marker: present in the IO directory"), marker)
+
+
+class OldDirectoryHint(SafeTestCase):
+    """A loaded ccbridge.il from before the move keeps polling the old directory."""
+
+    PHRASE = "restart Allegro"
+
+    def setUp(self):
+        super().setUp()
+        self.io, self.old = self.make_iodir(), self.make_iodir()
+        for name, value in (("IO_DIR", self.io), ("OLD_IO_DIR", self.old)):
+            p = mock.patch.object(allegro_eval, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.since = time.time() - 60
+        self.old_state = write_state_file(self.old)
+        self.touch(+5)
+
+    def touch(self, offset: float) -> None:
+        os.utime(self.old_state, (self.since + offset, self.since + offset))
+
+    def diag(self, iodir=None, live=True) -> str:
+        # Every path here is a temp directory, so the guard may be off.
+        with mock.patch.dict(os.environ, {"CCBRIDGE_TEST": "0" if live else "1"}):
+            return allegro_eval.diagnose_timeout(iodir or self.io, "9-00000000", False, 5.0,
+                                                 self.since, "")
+
+    def test_newer_old_state_is_reported_as_unverified(self):
+        hits = [ln for ln in self.diag().splitlines() if self.old in ln]
+        self.assertEqual(len(hits), 1, hits)
+        for part in ("unverified", "ccbridge.il", self.PHRASE):
+            self.assertIn(part, hits[0])
+
+    def test_older_or_absent_old_state_is_not(self):
+        self.touch(-5)
+        self.assertNotIn(self.old, self.diag())
+        os.remove(self.old_state)
+        self.assertNotIn(self.old, self.diag())
+
+    def test_custom_iodir_is_not_diagnosed_this_way(self):
+        self.assertNotIn(self.old, self.diag(self.make_iodir()))
+
+    def test_the_old_file_is_only_lstat_ed(self):
+        real_open, real_stat = open, os.stat
+
+        def watch(real):
+            def call(path, *a, **k):
+                if isinstance(path, str) and path.startswith(self.old):
+                    raise AssertionError(f"touched {path}")
+                return real(path, *a, **k)
+            return call
+        with mock.patch("builtins.open", watch(real_open)), \
+                mock.patch.object(os, "open", watch(os.open)), \
+                mock.patch.object(os, "stat", watch(real_stat)):
+            self.assertIn(self.old, self.diag())
+
+    def test_skipped_under_the_test_switch(self):
+        seen = []
+        real = os.lstat
+        with mock.patch.object(os, "lstat", lambda p, *a, **k: seen.append(p) or real(p, *a, **k)):
+            self.assertNotIn(self.old, self.diag(live=False))
+        self.assertEqual([p for p in seen if str(p).startswith(self.old)], [])
+
+    def test_the_old_directory_is_the_former_default(self):
+        self.assertIn('OLD_IO_DIR = r"C:\\SPB_Data\\ccbridge"',
+                      slurp(os.path.join(ROOT, "allegro_eval.py")))
+
+
+class ProfileGuard(SafeTestCase):
+
+    def live(self) -> str:
+        return os.path.join(os.path.abspath(os.environ["USERPROFILE"]), ".ccbridge")
+
+    def test_live_profile_directory_and_its_aliases_are_refused(self):
+        live = self.live()
+        drive, rest = live[0], live[3:]
+        with mock.patch.dict(os.environ, {"COMPUTERNAME": "TESTHOST"}):
+            forms = [live, live.upper(), live.replace("\\", "/"), live + r"\HOST\req.il",
+                     "\\\\?\\" + live, "\\\\.\\" + live + r"\HOST",
+                     f"\\\\?\\UNC\\localhost\\{drive}$\\{rest}",
+                     f"\\\\localhost\\{drive}$\\{rest}", f"\\\\127.0.0.1\\{drive}$\\{rest}",
+                     f"\\\\::1\\{drive}$\\{rest}", f"\\\\testhost\\{drive}$\\{rest}\\HOST"]
+            # The pure check first, so a broken guard never reaches the disk.
+            for form in forms:
+                self.assertTrue(bridge_io._under_live_root(form), form)
+            for form in forms:
+                with self.assertRaises(bridge_io.LiveDirRefused, msg=form):
+                    bridge_io.guard_path(form)
+        d = self.make_iodir()
+        with mock.patch.object(os.path, "realpath", lambda p, **k: live + r"\HOST"):
+            with self.assertRaises(bridge_io.LiveDirRefused):
+                bridge_io.guard_path(d)                       # a junction that leads there
+
+    def test_neighbours_stay_allowed(self):
+        self.assertFalse(bridge_io._under_live_root(self.live() + "2"))
+        self.assertFalse(bridge_io._under_live_root(os.environ["USERPROFILE"]))
+        bridge_io.guard_path(self.make_iodir())
+
+    def test_patching_the_profile_does_not_move_the_guard(self):
+        live = self.live()
+        with mock.patch.dict(os.environ, {"USERPROFILE": self.make_iodir()}):
+            for path in (live, r"C:\SPB_Data\ccbridge", allegro_eval.IO_DIR):
+                self.assertTrue(bridge_io._under_live_root(path), path)
+                with self.assertRaises(bridge_io.LiveDirRefused, msg=path):
+                    bridge_io.guard_path(path)
+            bridge_io.guard_path(bridge_io.default_iodir())   # the patched one is a temp dir
+
+
+class SkillIoDir(SkillSource, SafeTestCase):
+
+    def test_builds_the_same_path_as_python(self):
+        body = self.defun_raw("ccBridgeDefaultDir")
+        env = dict(re.findall(r'(ccb2_\w+) = getShellEnvVar\("(\w+)"\)', body))
+        parts = re.search(r'return\(strcat\((ccb2_\w+) "([^"]*)" (ccb2_\w+)\)\)', body)
+        self.assertIsNotNone(parts, body)
+        self.assertEqual((env[parts.group(1)], env[parts.group(3)]),
+                         ("USERPROFILE", "COMPUTERNAME"))
+        built = (os.environ["USERPROFILE"] + parts.group(2) + os.environ["COMPUTERNAME"])
+        self.assertTrue(same_path(built, bridge_io.default_iodir()), built)
+        self.assertRegex(self.code(), r"(?m)^ccBridgeDir = ccBridgeDefaultDir\(\)$")
+        self.assertNotIn("SPB_Data", self.comments_only_blanked())
+
+    def test_unusable_profile_gives_nil_and_no_slash_is_rewritten(self):
+        body = self.defun_raw("ccBridgeDefaultDir")
+        built = body.index("return(strcat(")
+        for guard in ("unless( and( stringp(ccb2_home) stringp(ccb2_host)) return(nil))",
+                      "unless( and( greaterp(strlen(ccb2_home) 2) greaterp(strlen(ccb2_host) 0))"
+                      " return(nil))",
+                      'unless( equal(substring(ccb2_home 2 1) ":") return(nil))',
+                      'unless( member(substring(ccb2_home 3 1) \'("/" "\\\\")) return(nil))'):
+            self.assertIn(guard, body)
+            self.assertLess(body.index(guard), built, guard)
+        letters = re.search(r'unless\( index\("([A-Za-z]+)" substring\(ccb2_home 1 1\)\) '
+                            r"return\(nil\)\)", body)
+        self.assertEqual(len(set(letters.group(1))), 52)
+        self.assertLess(letters.start(), built)
+        for fn in ("parseString", "buildString", "rexReplace", "pcreReplace"):
+            self.assertNotIn(fn, body)
+        # A bare drive root: its .ccbridge would inherit access for other accounts.
+        skip = body.index('while( member(substring(ccb2_home ccb2_i 1) \'("/" "\\\\")) '
+                          "ccb2_i = plus(ccb2_i 1))")
+        empty = body.index("when( greaterp(ccb2_i strlen(ccb2_home)) return(nil))")
+        self.assertTrue(skip < empty < built)
+
+    def test_a_missing_directory_never_names_a_real_path(self):
+        # The load-time gate and anything else that builds a path without a
+        # directory gets a name Windows cannot hold, not "/req.il" and no error.
+        path = self.defun_raw("ccBridgePath")
+        stand_in = re.search(r'strcat\(if\( ccBridgeDir ccBridgeDir "([^"]*)"\) "/" ccb2_name\)',
+                             path)
+        self.assertIsNotNone(stand_in, path)
+        self.assertRegex(stand_in.group(1), r'[<>|?*]')
+
+    def test_every_entry_point_stops_without_a_directory(self):
+        first = {
+            "ccBridgeEnsureDir": "unless( ccBridgeDir return(nil))",
+            "ccBridgeWriteState": "unless( ccBridgeDir return(nil))",
+            "ccBridgePollBody": "unless( ccBridgeDir return(t))",
+            "ccBridgeExec": "unless( ccBridgeEnsureDir() return(nil))",
+            "ccBridgeWatch": "unless( ccBridgeEnsureDir() return(ccBridgeNoDir()))",
+        }
+        for name, guard in first.items():
+            with self.subTest(name):
+                body = self.defun(name)
+                statements = body[self.span(body, body.index("prog("))[0]:]
+                statements = statements[statements.index(")") + 1:].lstrip()
+                self.assertTrue(statements.startswith(guard), statements[:90])
+
+    def test_directory_is_created_one_level_at_a_time(self):
+        body = self.defun_raw("ccBridgeEnsureDir")
+        parent = body.index('errset(createDir(strcat(getShellEnvVar("USERPROFILE") "/.ccbridge")))')
+        gate = body.index("when( equal(ccBridgeDir ccBridgeDefaultDir())")
+        leaf = body.index("errset(createDir(ccBridgeDir))")
+        self.assertTrue(gate < parent < leaf < body.index("return(isDir(ccBridgeDir))"))
+        self.assertEqual(body.count("createDir("), 2)
+
+    def test_load_reports_a_missing_directory_once_and_still_registers(self):
+        code = self.code()
+        call = "unless( ccBridgeEnsureDir() ccBridgeNoDir())"
+        self.assertEqual(code.count(call), 1)
+        self.assertLess(code.index(call), code.index("axlCmdRegister("))
+        self.assertEqual(code.count("ccBridgeNoDir()"), 2, "load and ccbridgewatch only")
+        body = self.defun_raw("ccBridgeNoDir")
+        self.assertIn("USERPROFILE", body)
+        self.assertIn("COMPUTERNAME", body)
+        self.assertIn("return(nil)", body)
+
+    def test_change_log_records_the_move(self):
+        raw = self.raw()
+        entry = raw[raw.index("; 2026-12-23 "):raw.index("; 2026-09-19 ")]
+        self.assertGreaterEqual(entry.count("[*]"), 4)
+        for word in ("roaming", "0x5C", "USERPROFILE", "enable"):
+            self.assertIn(word, entry)
+
+
+# ============================================================ one owner per directory
+
+OWN_REQUEST = "count"
+
+
+class SingleOwner(FakeCase):
+    """Two sessions on one IO directory: only the owner runs requests."""
+
+    def pair(self, **kw) -> tuple[str, FakeAllegro, FakeAllegro]:
+        """Two fakes with the same session id (measured: two Allegro that load
+        in the same second get the same one), driven by hand, not by threads."""
+        d = self.make_iodir()
+        fakes = [FakeAllegro(d, "v2", session="1789000000", **kw) for _ in range(2)]
+        for fake in fakes:
+            self.addCleanup(fake.stop)
+            if fake.own:
+                fake._load()
+        return d, fakes[0], fakes[1]
+
+    @staticmethod
+    def put(d: str, seq: str, code: str = OWN_REQUEST) -> None:
+        bridge_io.atomic_write(d, "req.il", allegro_eval.wrap(code, seq), "req-t.tmp")
+
+    def test_old_rule_shares_requests_and_new_rule_does_not(self):
+        for owner, expected in ((False, [2, 2]), (True, [4, 0])):
+            d, a, b = self.pair(owner=owner)
+            for i in range(4):
+                self.put(d, f"{i}-00000000")
+                (b if i % 2 else a)._tick()
+                (a if i % 2 else b)._tick()
+            self.assertEqual([len(a.executed), len(b.executed)], expected, f"owner={owner}")
+
+    def test_every_request_goes_to_the_owner(self):
+        d = self.make_iodir()
+        a = self.start_fake(d, session="1789000001")
+        b = self.start_fake(d, session="1789000002")
+        for _ in range(20):
+            res = allegro_eval.evaluate("count", iodir=d, send=False, timeout=10)
+            self.assertEqual(res["claim"].split("-")[0], "1789000001")
+        self.assertEqual((a.counter, b.counter), (20, 0))
+
+    def test_processes_racing_with_one_session_id_never_overlap(self):
+        d = self.make_iodir()
+        ctx = multiprocessing.get_context("spawn")
+        with concurrent.futures.ProcessPoolExecutor(5, mp_context=ctx) as pool:
+            futs = [pool.submit(__import__("_workers").contend, d, "1789000000", 2.0)
+                    for _ in range(5)]
+            results = [f.result(timeout=60) for f in futs]
+        self.assertEqual(sum(overlaps for _, overlaps in results), 0, results)
+        self.assertGreater(sum(owned for owned, _ in results), 20, results)
+        self.assertGreater(sum(1 for owned, _ in results if owned), 1, "nobody else got a turn")
+        self.assertEqual([n for n in os.listdir(d) if n.startswith(("own-", "owner-"))], [])
+
+    def test_a_killed_owner_can_be_replaced(self):
+        d = self.make_iodir()
+        flag = os.path.join(d, "holding.flag")
+        ctx = multiprocessing.get_context("spawn")
+        proc = ctx.Process(target=__import__("_workers").hold_owner, args=(d, flag, 60))
+        proc.start()
+        self.addCleanup(proc.kill)
+        deadline = time.time() + 30
+        while not os.path.exists(flag) and time.time() < deadline:
+            time.sleep(0.05)
+        other = Ownership(d, "1789000000")
+        self.assertFalse(other.own())
+        info = bridge_io.read_owner(d)
+        self.assertRegex(info["token"], r"^1789000000-\d+$")
+        self.assertIn(proc.pid, [pid for pid, _ in info["holders"]])
+        proc.kill()
+        proc.join(10)
+        self.assertTrue(other.own())
+        other.release()
+        self.assertIsNone(bridge_io.read_owner(d))
+
+    def test_refused_session_touches_nothing_and_a_new_owner_discards(self):
+        d = self.make_iodir()
+        first = self.start_fake(d, armed=True)
+        first.block_posts = True                     # alive, but req.il stays queued
+        self.put(d, "7-00000000")
+        with open(os.path.join(d, "run-1-1.il"), "w") as fh:
+            fh.write("left by somebody")
+        b = FakeAllegro(d, "v2")
+        self.addCleanup(b.stop)
+        b._load()
+        b.trigger()
+        self.assertEqual((b.armed, b.executed), (False, []))
+        for name in ("run-1-1.il", "req.il"):
+            self.assertTrue(os.path.exists(os.path.join(d, name)), name)
+        first.stop()                                 # its process ends
+        self.assertTrue(b.watch())
+        for name in ("run-1-1.il", "req.il"):
+            self.assertFalse(os.path.exists(os.path.join(d, name)), name)
+        self.assertEqual(b.executed, [])
+
+    def test_restart_overlap_takes_over_by_itself(self):
+        d, old, new = self.pair()
+        self.assertFalse(new.armed)
+        old.stop()
+        new._retry_at = 0
+        new._tick()
+        self.assertTrue(new.armed)
+        self.assertEqual(bridge_io.read_owner(d)["token"], new.own.token)
+
+    def test_retry_stops_when_the_owner_is_alive_or_after_twenty_ticks(self):
+        d, old, new = self.pair()
+        old.tick = 14
+        os.utime(os.path.join(d, "poller.state"), (1, 1))
+        new.retry_base = 1
+        old._tick()                                  # the owner's heartbeat moves
+        new._retry_at = 0
+        new._tick()
+        self.assertEqual((new.retry_left, new.armed), (0, False))
+        d, old, new = self.pair()
+        for _ in range(20):
+            self.assertGreater(new.retry_left, 0)
+            new._retry_at = 0
+            new._tick()
+        self.assertEqual((new.retry_left, new.armed), (0, False))
+
+    def test_unwatch_inside_a_request_answers_first_then_releases(self):
+        d = self.make_iodir()
+        fake = self.start_fake(d)
+        res = allegro_eval.evaluate("unwatch", iodir=d, send=False, timeout=10)
+        self.assertEqual(res["status"], "ok")
+        deadline = time.time() + 5
+        while bridge_io.read_owner(d) and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertIsNone(bridge_io.read_owner(d))
+        state = bridge_io.read_state(os.path.join(d, "poller.state"), "CCBRIDGE-STATE/1")
+        self.assertEqual((state["reason"], state["armed"]), ("stopped", "no"))
+        self.put(d, "9-00000000")
+        fake.trigger()                               # sendcmd: still refused
+        self.assertEqual(len(fake.executed), 1)
+        self.assertTrue(fake.watch())
+        res = allegro_eval.evaluate("unwatch+watch", iodir=d, send=False, timeout=10)
+        self.assertEqual(res["status"], "ok")
+        res = allegro_eval.evaluate("count", iodir=d, send=False, timeout=10)
+        self.assertEqual(res["status"], "ok", "ccbridgewatch cancels the pending release")
+
+    def test_sendcmd_only_session_acquires_once_unless_refused(self):
+        d = self.make_iodir()
+        a = FakeAllegro(d, "v2", armed=False)
+        b = FakeAllegro(d, "v2", armed=False)
+        for fake in (a, b):
+            self.addCleanup(fake.stop)
+        self.put(d, "1-00000000")
+        a.trigger()
+        self.assertEqual([seq for seq, _ in a.executed], ["1-00000000"], "it was not discarded")
+        self.put(d, "2-00000000")
+        b.trigger()
+        a.stop()
+        b.trigger()                                  # refused once: only ccbridgewatch helps
+        self.assertEqual(b.executed, [])
+
+
+class OwnerReport(SafeTestCase):
+
+    def lock(self, d: str, text: str = "1789000000-1\n") -> str:
+        path = os.path.join(d, "owner.lock")
+        with open(path, "w", encoding="ascii", newline="\r\n") as fh:
+            fh.write(text)
+        return path
+
+    def lines(self, d: str, holders=()) -> str:
+        with mock.patch.object(bridge_io, "holders", lambda _p: list(holders)):
+            return "\n".join(allegro_eval.owner_lines(d, self.procs))
+
+    def test_owner_lock_is_read_strictly(self):
+        d = self.make_iodir()
+        self.assertIsNone(bridge_io.read_owner(d))
+        self.lock(d)
+        self.assertEqual(bridge_io.read_owner(d), {"token": "1789000000-1", "holders": []})
+        for bad in ("", "x", "1-2-3\n", "1-1\nextra\n", "1-1 \x07\n", "9" * 400 + "-1\n"):
+            self.lock(d, bad)
+            self.assertEqual(bridge_io.read_owner(d)["token"], "", repr(bad))
+        self.assertIsNone(bridge_io.read_owner(""))
+        os.remove(self.lock(d))                       # no handle was left open
+
+    def test_owner_is_named_with_its_process(self):
+        d = self.make_iodir()
+        self.assertIn("no Allegro owns", self.lines(d))
+        self.lock(d)
+        text = self.lines(d, [(4242, "Some Product Name")])
+        for part in ("1789000000-1", "unverified", "Some Product Name (pid 4242)"):
+            self.assertIn(part, text)
+        self.assertNotIn("close", text, "pid 4242 is the running allegro.exe")
+        text = self.lines(d)
+        self.assertIn("left behind", text)
+        self.assertIn("holder unknown", text)
+
+    def test_a_child_that_inherited_the_handle_is_pointed_out(self):
+        d = self.make_iodir()
+        path = self.lock(d)
+        with open(path):                             # held by this python process
+            real = "\n".join(allegro_eval.owner_lines(d, self.procs))
+        self.assertIn(f"pid {os.getpid()}", real)
+        for text in (real, self.lines(d, [(777, "helper.exe")])):
+            self.assertIn("not an Allegro", text)
+            self.assertIn("close that program, then type ccbridgewatch", text)
+        both = self.lines(d, [(777, "helper.exe"), (4242, "allegro.exe")])
+        self.assertNotIn("close that program", both)
+
+    def test_status_and_timeout_name_the_owner(self):
+        d = self.make_iodir()
+        self.lock(d)
+        self.procs = self.procs * 2
+        with mock.patch.object(allegro_eval, "IO_DIR", d), \
+                mock.patch.object(bridge_io, "holders", lambda _p: [(4242, "allegro.exe")]), \
+                mock.patch.object(mcp_server, "find_sendcmd", lambda: "fake.exe"), \
+                mock.patch.object(mcp_server, "evaluate", lambda *a, **k: {
+                    "result": "t", "warnings": []}):
+            status = mcp_server.tool_status({})
+            diag = allegro_eval.diagnose_timeout(d, "9-00000000", False, 5.0, time.time(), "")
+        for text in (status, diag):
+            self.assertIn("session 1789000000-1", text)
+            self.assertIn("allegro.exe (pid 4242)", text)
+            self.assertIn("ccbridgeunwatch in the owner, then ccbridgewatch in the other", text)
+        self.assertNotIn("may claim requests", diag)
+
+
+# ============================================================ design parameter
+
+class DesignParameter(FakeCase):
+
+    SEQ = "12-0badcafe"
+
+    def not_sent(self, design, **kw) -> str:
+        d = self.make_iodir()
+        with self.assertRaises(allegro_eval.BridgeError) as cm:
+            allegro_eval.evaluate(kw.pop("code", "t"), iodir=d, send=False, timeout=0.2,
+                                  design=design, **kw)
+        self.assertEqual(os.listdir(d), [], "nothing may touch the directory")
+        text = str(cm.exception)
+        self.assertTrue(text.startswith("NOT SENT:"), text)
+        return text
+
+    def answer(self, reply, design="Board_A.brd", code="count",
+               check=True) -> tuple[str, dict | str]:
+        """evaluate() against a hand-made reply: reply(seq) gives status, RESULT, OUTPUT."""
+        d = self.make_iodir()
+        sent = []
+
+        def take(iodir, seq, _deadline):
+            sent.append(slurp(os.path.join(iodir, "req.il")))
+            os.remove(os.path.join(iodir, "req.il"))
+            for name in ("resp.txt", "resp.done"):
+                open(os.path.join(iodir, name), "w").close()
+            status, result, output = (*reply(seq), "")[:3]
+            return {"seq": seq, "status": status, "output": output, "result": result,
+                    "bridge": "2", "claim": "1-1", "capture": "yes", "complete": True}
+        with mock.patch.object(allegro_eval, "_wait_response", take):
+            try:
+                got = allegro_eval.evaluate(code, iodir=d, send=False, timeout=5, design=design,
+                                            check=check)
+            except allegro_eval.BridgeError as exc:
+                got = str(exc)
+        self.assertEqual([n for n in os.listdir(d) if n.startswith("resp")], [],
+                         "the reply files are cleaned up either way")
+        return sent[0], got
+
+    def test_request_text_is_exact(self):
+        path = "C:/work/Rev 2/Board_A.brd"
+        for design, compared in (
+                ("Board_A.brd", '(rindex(axlGetDrawingName() "/") "")) "/board_a.brd")'),
+                (path, f'(axlGetDrawingName() "")) "{path.lower()}")')):
+            text = allegro_eval.wrap("count\nt", self.SEQ, design=design)
+            self.assertEqual(text.split("\n"), [
+                f'ccBridgeSeq = "{self.SEQ}"',
+                f"unless( equal(lowerCase(or{compared} "
+                f'error("ccBridgeDesignMismatch {self.SEQ} %L" axlGetDrawingName()))',
+                "or( errset( setq( ccBridgeRaw progn( count",
+                "t",
+                ")) t) setq( ccBridgeRaw 'ccBridgeReqError))", ""])
+            self.assertEqual(req_check.check_text(text), [])
+
+    def test_code_keeps_its_line_numbers_and_the_plain_wrapper(self):
+        for code in ("count", "a\nb\n\nc", "\nb", "; note\nb", *self.HOSTILE):
+            text = allegro_eval.wrap(code, self.SEQ, design="a.brd")
+            lines = text.split("\n")
+            for k, line in enumerate(code.rstrip().split("\n"), 1):
+                self.assertTrue(lines[k + 1].endswith(line), f"line {k} of {code!r}")
+            seq, _check, rest = text.split("\n", 2)
+            self.assertEqual(seq + "\n" + rest.replace("progn( ", "progn(\n", 1),
+                             allegro_eval.wrap(code, self.SEQ), repr(code))
+
+    def test_backslashes_and_case_are_normalised_before_the_request(self):
+        path = "C:/work/Sub/BOARD_A.brd"
+        for design in (path.replace("/", "\\", 2), path.lower()):
+            sent, got = self.answer(lambda seq: ("ok", "7"), design=design)
+            self.assertIn(f'"{path.lower()}") error(', sent.split("\n")[1])
+            self.assertNotIn("\\", sent)
+            self.assertEqual(got["result"], "7")
+        # A name that only looks like SKILL syntax or a format stays plain text.
+        sent, _ = self.answer(lambda seq: ("ok", "t"), design="a')%s;(b.brd")
+        self.assertIn('"/a\')%s;(b.brd") error(', sent)
+        self.assertEqual(req_check.check_text(sent), [])
+
+    def test_unusable_designs_are_not_sent(self):
+        for bad in ("", " ", " a.brd", "a.brd ", 'a".brd', "a\n.brd", "a\t.brd", "a\x7f.brd",
+                    "\u8a31.brd", "a" * 261, 5, b"a.brd", ["a.brd"], True):
+            with self.subTest(repr(bad)[:20]):
+                self.assertIn("design", self.not_sent(bad))
+                self.assertIn("design", self.not_sent(bad, check=False))
+        self.assertIn("legacy_wrap", self.not_sent("a.brd", legacy_wrap=True))
+
+    # Texts that ran on the wrong design, or hid the answer, under an earlier
+    # layout of the check (measured on 17.4), or would by their brackets alone.
+    HOSTILE = (
+        "#.(hC = 99)", "nil #.(hC = 99) )",
+        "nil ; \f ) hC = 99)) t) progn(progn(progn(nil",
+        "nil ; \\\nprogn(progn(progn(progn(progn(\n) hC = 99)) t) nil",
+        "hC = 99 ; x \\", "+ 1", "\0", "hC = 99\rnil",
+        "nil)\naxlSaveDesign()\nprogn(nil", "t)))) hC = 99", "(t", '"open', "/* open",
+    )
+
+    def test_line_two_is_the_check_and_nothing_else(self):
+        expected = allegro_eval.wrap("t", self.SEQ, design="a.brd").split("\n")[1]
+        self.assertTrue(expected.startswith("unless( ") and expected.endswith("))"))
+        self.assertEqual(req_check._blank_strings_and_comments(expected)[1], [], expected)
+        code = req_check._blank_strings_and_comments(expected)[0]
+        self.assertEqual(SkillSource.span(code, 0), (len("unless"), len(code) - 1),
+                         "one form, from the first character to the last")
+        for code in self.HOSTILE:
+            sent, got = self.answer(lambda seq: ("ok", "t"), design="a.brd", code=code,
+                                    check=False)
+            self.assertEqual(sent.split("\n")[1].replace(got["seq"], self.SEQ), expected,
+                             repr(code))
+
+    def test_code_evaluated_while_it_is_read_does_not_run_on_another_design(self):
+        d = self.make_iodir()
+        fake = self.start_fake(d, "v2")
+        for code in ("#.count", "t\n#.count"):
+            with self.assertRaises(allegro_eval.BridgeError) as cm:
+                allegro_eval.evaluate(code, iodir=d, send=False, timeout=10, design="other.brd")
+            self.assertTrue(str(cm.exception).startswith("NOT RUN:"), cm.exception)
+            self.assertEqual(fake.counter, 0, repr(code))
+        allegro_eval.evaluate("#.count", iodir=d, send=False, timeout=10, design="Board_A.brd")
+        self.assertEqual(fake.counter, 1, "the payload does work on the right design")
+
+    def test_the_right_design_changes_nothing_for_the_code(self):
+        d = self.make_iodir()
+        fake = self.start_fake(d, "v2")
+        for code in ("print:one", "print:one\ntwo\n\nthree", "\nprint:one", "; note\nt", "error"):
+            seen = []
+            for design in (None, "Board_A.brd"):
+                res = allegro_eval.evaluate(code, iodir=d, send=False, timeout=10, design=design)
+                seen.append((res["status"], res["result"], res["output"], fake.executed[-1][1]))
+            self.assertEqual(seen[0], seen[1], repr(code))
+            self.assertEqual(seen[0][3], code.strip())
+
+    def test_mismatch_evaluates_nothing_and_leaves_nothing(self):
+        d = self.make_iodir()
+        fake = self.start_fake(d, "v2")
+        fake.leak_on_error = True                    # load() keeps the claimed file open
+        for design, runs in (("board_a.BRD", True), ("C:/x/BOARD_A.brd", True),
+                             ("other.brd", False), ("C:/temp/Board_A.brd", False)):
+            before = fake.counter
+            try:
+                res = allegro_eval.evaluate("count", iodir=d, send=False, timeout=10,
+                                            design=design)
+                self.assertEqual(res["status"], "ok")
+            except allegro_eval.BridgeError as exc:
+                self.assertTrue(str(exc).startswith("NOT RUN:"), exc)
+                self.assertIn("C:/x/Board_A.brd", str(exc))
+            self.assertEqual(fake.counter - before, int(runs), design)
+        res = allegro_eval.evaluate("error", iodir=d, send=False, timeout=10,
+                                    design="Board_A.brd")
+        self.assertEqual((res["status"], res["result"]), ("error", "see OUTPUT section"))
+        deadline = time.time() + 5
+        while any(n.startswith("run-") for n in os.listdir(d)) and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual([n for n in os.listdir(d) if n.startswith("run-")], [])
+        self.assertEqual(fake.graves, [])
+
+    @staticmethod
+    def mismatch(seq: str, shown: str = '"C:/x/other.brd"') -> str:
+        """OUTPUT as 17.4 writes it when line 2 raises."""
+        return (f"*Error* ccBridgeDesignMismatch {seq} {shown}\n"
+                '*Error* load: error while loading file - "C:/x/run-1-1.il" at line 2\n')
+
+    def test_mismatch_is_not_run_and_names_both_designs(self):
+        for shown in ('"C:/x/other.brd"', "nil", '"a\\"b"', '"\u8a31"', '""'):
+            _, text = self.answer(lambda seq: ("error", "see OUTPUT section",
+                                               self.mismatch(seq, shown)))
+            self.assertTrue(text.startswith("NOT RUN:"), text)
+            self.assertIn("Board_A.brd", text)
+            self.assertNotIn("error while loading", text)
+        _, text = self.answer(lambda seq: ("error", "see OUTPUT section", self.mismatch(seq)))
+        self.assertIn('the open design is "C:/x/other.brd";', text)
+
+    def test_other_answers_stay_answers(self):
+        ordinary = (
+            ("another seq", "error", lambda seq: self.mismatch("1-00000000")),
+            ("a longer seq", "error", lambda seq: self.mismatch(seq + "0")),
+            ("not at the start", "error", lambda seq: "printed first\n" + self.mismatch(seq)),
+            ("status ok", "ok", lambda seq: self.mismatch(seq)),
+        )
+        for name, status, output in ordinary:
+            with self.subTest(name):
+                _, got = self.answer(lambda seq: (status, "x", output(seq)))
+                self.assertIsInstance(got, dict, got)
+                self.assertEqual((got["status"], got["result"]), (status, "x"))
+        _, got = self.answer(lambda seq: ("error", "x", self.mismatch(seq)), design=None)
+        self.assertEqual(got["status"], "error", "without design nothing is a mismatch")
+        _, got = self.answer(lambda seq: ("ok", "ccBridgeReqError", "*Error* eval: undefined"))
+        self.assertEqual(got["status"], "error", "a runtime error on the right design")
+
+    def test_cli_and_mcp_pass_the_design_on(self):
+        seen = []
+
+        def fake(code, **kw):
+            seen.append(kw.get("design"))
+            return {"status": "ok", "output": "", "result": "t", "warnings": []}
+        with mock.patch.object(allegro_eval, "evaluate", fake), mock.patch("sys.stdout"):
+            allegro_eval.main(["t", "--design", "a.brd"])
+            allegro_eval.main(["t"])
+        with mock.patch.object(mcp_server, "evaluate", fake):
+            for args in ({"design": "b.brd"}, {}, {"design": ""}):
+                mcp_server.tool_eval({"code": "t", **args})
+        self.assertEqual(seen, ["a.brd", None, "b.brd", None, ""])
+        schema = next(t for t in mcp_server.TOOLS if t["name"] == "allegro_eval")["inputSchema"]
+        self.assertEqual(schema["properties"]["design"]["type"], "string")
+        self.assertEqual(schema["required"], ["code"])
+
+
+# ============================================================ ownership in ccbridge.il
+
+class SkillOwnership(SkillSource, SafeTestCase):
+
+    def order(self, body: str, *parts: str) -> None:
+        at = -1
+        for part in parts:
+            found = body.find(part, at + 1)
+            self.assertGreater(found, at, f"{part!r} missing or out of order in:\n{body}")
+            at = found
+
+    def test_owner_is_an_open_port(self):
+        self.assertIn("openportp(ccBridgeOwnPort)", self.defun("ccBridgeOwns"))
+
+    def test_own_reserves_and_always_cleans_up(self):
+        reserve = self.defun_raw("ccBridgeReserve")
+        self.assertIn("ccb2_i 1000)", reserve)
+        self.assertIn('when( car(errset(createDir(ccBridgePath(strcat("own-" ccb2_tok))))) '
+                      "return(ccb2_tok))", reserve)
+        own = self.defun_raw("ccBridgeOwn")
+        self.order(own, "when( ccBridgeOwns() return(t))", "ccb2_tok = ccBridgeReserve()",
+                   "unless( ccb2_tok return(nil))",
+                   "ccb2_ok = car(errset(ccBridgeOwnAs(ccb2_tok)))",
+                   'errset(deleteFile(ccBridgePath(strcat("owner-" ccb2_tok ".tmp"))))',
+                   'errset(deleteDir(ccBridgePath(strcat("own-" ccb2_tok))))',
+                   "return(ccb2_ok)")
+        self.assertEqual(own.count("return("), 3, "no exit between reserving and cleaning up")
+        self.assertEqual(self.code().count("deleteDir("), 1, "only its own reservation")
+
+    def test_own_as_checks_every_step(self):
+        body = self.defun_raw("ccBridgeOwnAs")
+        self.order(
+            body,
+            "when( isFile(ccb2_lock) errset(deleteFile(ccb2_lock)))",
+            "when( isFile(ccb2_lock) return(nil))",
+            "errset(outfile(ccb2_tmp ",
+            "ccb2_r = errset(renameFile(ccb2_tmp ccb2_lock))",
+            "unless( and( ccb2_r car(ccb2_r)) return(nil))",
+            "errset(infile(ccb2_lock))",
+            "unless( ccBridgeTokenLine(ccb2_line ccb2_tok)",
+            "return(nil)",
+            "ccBridgeOwnPort = ccb2_p",
+            "return(t)")
+        a, b = self.span(body, body.index("unless( ccBridgeTokenLine("))
+        self.assertIn("errset(close(ccb2_p))", body[a:b])
+        self.assertEqual(self.code().count("ccBridgeOwnPort = ccb2_p"), 1)
+        line = self.defun_raw("ccBridgeTokenLine")
+        self.assertIn("equal(substring(ccb2_line 1 ccb2_n) ccb2_tok)", line)
+        self.assertIn('not( index("0123456789" substring(ccb2_line plus(ccb2_n 1) 1)))', line)
+
+    def test_state_is_written_only_by_the_owner(self):
+        body = self.defun("ccBridgeWriteState")
+        self.order(body, "unless( ccBridgeOwns() return(nil))", "outfile(")
+        self.assertEqual(self.raw().count('ccBridgePath("poller.state")'), 2,
+                         "one writer, and the retry that only reads its time")
+        self.assertNotIn("outfile", self.defun("ccBridgeStateTime"))
+
+    def test_takeover_is_for_owners(self):
+        body = self.defun_raw("ccBridgeTakeover")
+        self.order(body, "unless( ccBridgeOwns() return(nil))", "ccBridgeStartupSweep()",
+                   'ccb2_req = ccBridgePath("req.il")', "errset(deleteFile(ccb2_req))",
+                   "'ccBridgeStaleAny", 'ccBridgeWriteState("stale-pending")')
+        self.assertEqual(self.code().count("ccBridgeStartupSweep()"), 1)
+        watch = self.defun("ccBridgeWatch")
+        self.order(watch, "ccBridgeReleasePending = nil",
+                   "when( and( ccBridgeTimerId ccBridgeOwns()) return(t))",
+                   "unless( ccBridgeOwns()", "unless( ccBridgeOwn() return(ccBridgeRefused()))",
+                   "ccBridgeTakeover()", "ccBridgeRetryStop()", "axlUIWTimerAdd(")
+        a, b = self.span(watch, watch.index("unless( ccBridgeOwns()"))
+        self.assertTrue(a < watch.index("ccBridgeTakeover()") < b,
+                        "arming what Exec acquired must not discard its request")
+
+    def test_exec_looks_at_nothing_before_it_owns(self):
+        body = self.defun_raw("ccBridgeExec")
+        a, b = self.span(body, body.index("unless( ccBridgeOwns()"))
+        gate = body[a:b + 1]
+        self.order(gate, "unless( ccBridgeMayAcquire return(nil))",
+                   'unless( isFile(ccBridgePath("req.il")) return(nil))',
+                   "unless( ccBridgeOwn()", "ccBridgeRefused()", "return(nil)")
+        for call in ("deleteFile", "ccBridgeStartupSweep", "ccBridgeTakeover", "TimerAdd"):
+            self.assertNotIn(call, body)
+        self.assertNotIn("req.il", body[:a])
+        self.order(body[b:], 'unless( isFile(ccBridgePath("req.il")) return(nil))',
+                   "ccBridgeIsStale()", "ccBridgeRun()")
+
+    def test_a_refusal_is_final_for_exec_and_disarms(self):
+        body = self.defun("ccBridgeRefused")
+        self.order(body, "ccBridgeStopTimer()", "ccBridgeMayAcquire = nil", "return(nil)")
+        code = self.code()
+        self.assertEqual(re.findall(r"ccBridgeMayAcquire = (\w+)", code).count("t"), 1,
+                         "only its initial value lets Exec acquire")
+        self.assertIn("ccBridgeMayAcquire = nil", self.defun("ccBridgeUnwatch"))
+
+    def test_release_comes_after_the_answer(self):
+        body = self.defun("ccBridgeExec")
+        self.order(body, "ccBridgeBusy = nil", "ccBridgeWriteState(ccb2_reason)",
+                   "when( ccBridgeReleasePending ccBridgeFinishRelease())", "return(t)")
+        unwatch = self.defun("ccBridgeUnwatch")
+        a, b = self.span(unwatch, unwatch.index("if( ccBridgeBusy then"))
+        self.order(unwatch[a:b + 1], "ccBridgeReleasePending = ccBridgeOwns()", "else",
+                   "ccBridgeFinishRelease()")
+        self.assertEqual(self.code().count("ccBridgeFinishRelease()"), 2)
+        finish = self.defun_raw("ccBridgeFinishRelease")
+        self.order(finish, 'ccBridgeWriteState("stopped")', "ccBridgeRelease()")
+        release = self.defun_raw("ccBridgeRelease")
+        self.order(release, "errset(close(ccBridgeOwnPort))", "ccBridgeOwnPort = nil",
+                   'errset(deleteFile(ccBridgePath("owner.lock")))')
+
+    def test_poll_stops_when_the_port_is_gone(self):
+        body = self.defun("ccBridgePollBody")
+        a, b = self.span(body, body.index("unless( ccBridgeOwns()"))
+        self.order(body[a:b + 1], "ccBridgeStopTimer()", "axlMsgPut(", "return(t)")
+        self.assertLess(b, body.index("ccBridgeSweepGraves()"))
+        self.assertLess(b, body.index("isFile("))
+
+    def test_retry_watches_the_owner_and_gives_up(self):
+        start = self.defun("ccBridgeRetryStart")
+        self.assertIn("ccBridgeRetryBase = ccBridgeStateTime()", start)
+        self.assertIn("axlUIWTimerAdd(nil 3000 nil 'ccBridgeRetryTick)", start)
+        self.assertIn("eq(ccb2_timerId ccBridgeRetryId)", self.defun("ccBridgeRetryTick"))
+        body = self.defun_raw("ccBridgeRetryBody")
+        alive = body.index("unless( equal(ccBridgeStateTime() ccBridgeRetryBase)")
+        a, b = self.span(body, alive)
+        self.order(body[a:b + 1], "ccBridgeRetryStop()", "axlMsgPut(", "return(t)")
+        self.order(body[b:], "errset(deleteFile(ccb2_lock))", "unless( isFile(ccb2_lock)",
+                   "ccBridgeRetryStop()", 'axlShellPost("ccbridgewatch")',
+                   "unless( lessp(ccBridgeRetryCount 20)", "ccBridgeRetryStop()")
+        self.assertIn("when( ccBridgeRetryId", self.defun("ccBridgeRetryStop"))
+
+    def test_change_log_records_the_owner_rule(self):
+        raw = self.raw()
+        log = raw[raw.index("; 2026-12-23 "):raw.index("; 2026-09-19 ")]
+        for word in ("owner.lock", "same session id", "createDir", "discards", "poller.state",
+                     "ccbridgeunwatch"):
+            self.assertIn(word, log)
 
 
 if __name__ == "__main__":

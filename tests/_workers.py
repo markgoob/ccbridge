@@ -39,6 +39,55 @@ def eval_many(iodir: str, n: int, code: str = "count") -> list:
     return out
 
 
+def contend(iodir: str, session: str, seconds: float) -> tuple[int, int]:
+    """Race for owner.lock until time is up; returns (times owned, overlaps seen).
+
+    `critical` exists exactly while somebody believes to be the owner. Every
+    other release only closes the port, as a killed Allegro would, so the next
+    one starts from a leftover owner.lock. Pauses around rename and delete widen
+    the gaps between the steps of ccBridgeOwn; without them the race that the
+    read-back is for almost never happens.
+    """
+    _prepare(iodir)
+    import random
+
+    def pausing(real):
+        def call(*args):
+            time.sleep(random.choice((0, 0, 0.001, 0.004)))
+            real(*args)
+            time.sleep(random.choice((0, 0, 0.001, 0.004)))
+        return call
+    os.rename, os.remove = pausing(os.rename), pausing(os.remove)
+    from fake_allegro import Ownership
+    own = Ownership(iodir, session)
+    critical = os.path.join(iodir, "critical")
+    owned = overlaps = 0
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if not own.own():
+            continue
+        owned += 1
+        try:
+            os.close(os.open(critical, os.O_CREAT | os.O_EXCL))
+            time.sleep(random.uniform(0, 0.003))
+            os.remove(critical)
+        except OSError:
+            overlaps += 1
+        own.release() if owned % 2 else own.close()
+    return owned, overlaps
+
+
+def hold_owner(iodir: str, flag: str, seconds: float) -> None:
+    """Become the owner, announce it through `flag`, then sit on it."""
+    _prepare(iodir)
+    from fake_allegro import Ownership
+    own = Ownership(iodir, "1789000000")
+    if own.own():
+        with open(flag, "w") as fh:
+            fh.write(own.token)
+        time.sleep(seconds)
+
+
 def hold_lock(iodir: str, flag: str, seconds: float) -> None:
     """Take client.lock, announce it through `flag`, then sit on it."""
     _prepare(iodir)

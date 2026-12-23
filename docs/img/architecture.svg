@@ -42,7 +42,7 @@
   <!-- C: IO dir -->
   <rect x="450" y="104" width="180" height="158" rx="10" fill="#fff8c5" stroke="#9a6700" stroke-width="1.5"/>
   <text x="540" y="132" text-anchor="middle" class="h">IO 目錄</text>
-  <text x="540" y="152" text-anchor="middle" class="s mono" style="font-size:12px">C:\SPB_Data\ccbridge</text>
+  <text x="540" y="152" text-anchor="middle" class="s mono" style="font-size:12px">%USERPROFILE%\.ccbridge</text>
   <rect x="462" y="164" width="156" height="26" rx="6" fill="#ffffff" stroke="#d4a72c"/>
   <text x="540" y="182" text-anchor="middle" class="chip mono">req.il</text>
   <rect x="462" y="196" width="156" height="26" rx="6" fill="#ffffff" stroke="#d4a72c"/>
@@ -53,7 +53,7 @@
   <!-- D: Allegro -->
   <rect x="710" y="98" width="230" height="170" rx="10" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
   <text x="825" y="126" text-anchor="middle" class="h">Allegro PCB Editor／APD</text>
-  <text x="825" y="146" text-anchor="middle" class="s">你開著的那個 session</text>
+  <text x="825" y="146" text-anchor="middle" class="s">持有 owner.lock 的 session</text>
   <rect x="726" y="158" width="198" height="94" rx="8" fill="#ffffff" stroke="#4ac26b"/>
   <text x="825" y="182" text-anchor="middle" class="chip mono" style="font-weight:700">ccbridge.il</text>
   <text x="825" y="205" text-anchor="middle" class="s">每 700 ms 輪詢一次</text>

@@ -1,7 +1,11 @@
 """Evaluate SKILL code inside a running Allegro PCB Editor / APD session.
 
 Transport, protocol v2 (see skill/ccbridge.il for the Allegro side and
-docs/bridge-v2.md for the whole protocol):
+docs/bridge-v2.md for the whole protocol). <iodir> is private to one user on
+one machine unless --iodir says otherwise: <USERPROFILE>/.ccbridge/<computer
+name>, built the same way by ccbridge.il. Whoever can write it can run SKILL in
+that user's Allegro. When several Allegro load ccbridge.il, exactly one owns
+<iodir> (it holds owner.lock open) and runs requests.
     1. gate      req_check on the wrapped code, before any disk access
     2. lock      <iodir>/client.lock, so clients never interleave
     3. install   <iodir>/req-<pid>-<seq>.tmp, then os.replace onto req.il
@@ -65,7 +69,10 @@ import req_check
 POWERSHELL = bridge_io.POWERSHELL
 NO_WINDOW = bridge_io.NO_WINDOW
 
-IO_DIR = r"C:\SPB_Data\ccbridge"
+# "" when there is none; never join a name onto that. Decided here, once: later on
+# powershell.exe may have created a profile folder that was missing.
+IO_DIR = bridge_io.default_iodir()
+OLD_IO_DIR = r"C:\SPB_Data\ccbridge"   # the default before 2026-12-23, for one diagnosis line
 SEQ_FILE = "seq.counter"
 REQ = "req.il"
 RESP = "resp.txt"
@@ -116,6 +123,14 @@ _COUNTER_RE = re.compile(r"^\d{1,12}$")
 
 SENTINEL = "ccBridgeReqError"
 SENTINEL_RESULT = "see OUTPUT section"
+
+NO_IO_DIR = (
+    "no IO directory: the default is <USERPROFILE>/.ccbridge/<computer name>, and "
+    "USERPROFILE must name a folder that already exists when this program starts, on a "
+    "drive letter and not the drive root itself. Correct the environment and start this "
+    "program again, or name a directory with --iodir "
+    "where the command has that option."
+)
 
 V1_STOP_WARNING = (
     "Allegro could not delete req.il after this request (held by: {holders}). "
@@ -191,7 +206,28 @@ def write_counter(iodir: str, value: int) -> str:
     return ""
 
 
-def wrap(code: str, seq: str, legacy: bool = False) -> str:
+DESIGN_MAX = 260
+DESIGN_TAG = "ccBridgeDesignMismatch"
+
+
+def check_design(design: str) -> str:
+    """The design as it goes into the request, or BridgeError when it is unusable.
+
+    It ends up inside a SKILL string literal, so only printable ASCII without
+    a double quote is taken, and every backslash becomes a slash, which is
+    also how axlGetDrawingName() reports paths.
+    """
+    if (not isinstance(design, str) or not 0 < len(design) <= DESIGN_MAX
+            or design != design.strip() or '"' in design
+            or not all(" " <= c <= "~" for c in design)):
+        raise BridgeError(
+            "NOT SENT: design must be the file name or full path of a design: 1 to "
+            f"{DESIGN_MAX} printable ASCII characters, no double quote, no blank at "
+            "either end. Nothing was written.")
+    return design.replace("\\", "/")
+
+
+def wrap(code: str, seq: str, legacy: bool = False, design: str | None = None) -> str:
     """Wrap user SKILL code so its value lands in the ccBridgeRaw global.
 
     Line 1 sets ccBridgeSeq and the caller's code starts on line 3, so an
@@ -199,13 +235,39 @@ def wrap(code: str, seq: str, legacy: bool = False) -> str:
     errset inside the request: a runtime error is printed to the capture and
     the value becomes the sentinel ccBridgeReqError, so load() always reaches
     the end of the file. legacy=True gives the pre-v2 form, byte for byte.
+
+    With design (as check_design returned it) line 2 compares the open design
+    and raises an error when it is another one. That error leaves load() before
+    the caller's code is read. The check must be the only thing on its line:
+    load() reads every form that starts on a line before it evaluates the first
+    of them (measured on 17.4), so code belonging to a form that starts next to
+    the check is read first, and a read-time #.(...) in it runs. The wrapper
+    therefore starts on line 3, in front of the caller's first line, which
+    keeps the line numbers; only the column on that line shifts.
+
+    A branch around the code would not do instead of an error, because the code
+    could close it: the 17.4 reader ends a ; comment at a form feed and
+    continues one after a trailing backslash (measured). An error out of load()
+    leaks the port of the claimed file; ccbridge.il v2 has gc() close it before
+    it deletes the file.
+
+    The drawing name is not converted on the SKILL side: a backslash byte in it
+    can be half of a cp950 character, and a mismatch is the safe answer.
     """
     body = code.rstrip()
     if legacy:
         return f'ccBridgeSeq = "{seq}"\nccBridgeRaw = progn(\n{body}\n)\n'
+    head = "or( errset( setq( ccBridgeRaw progn(\n"
+    if design is not None:
+        opened = "axlGetDrawingName()"
+        want = design.lower()
+        if "/" not in want:
+            opened, want = f'rindex({opened} "/")', "/" + want
+        head = (f'unless( equal(lowerCase(or({opened} "")) "{want}") '
+                f'error("{DESIGN_TAG} {seq} %L" axlGetDrawingName()))\n'
+                "or( errset( setq( ccBridgeRaw progn( ")
     return (f'ccBridgeSeq = "{seq}"\n'
-            "or( errset( setq( ccBridgeRaw progn(\n"
-            f"{body}\n"
+            f"{head}{body}\n"
             ")) t) setq( ccBridgeRaw 'ccBridgeReqError))\n")
 
 
@@ -243,6 +305,8 @@ def map_sentinel(parsed: dict) -> dict:
 def clear(iodir: str) -> list[str]:
     """Remove resp.txt, resp.done and req.il; return the names that stayed."""
     stuck = []
+    if not iodir:
+        return stuck
     for name in (RESP, DONE, REQ):
         try:
             os.remove(os.path.join(iodir, name))
@@ -273,10 +337,10 @@ def _v1_out_tmp(iodir: str, since: float | None) -> tuple[bool, bool]:
 
 def transport_state(iodir: str = IO_DIR, since: float | None = None) -> dict:
     """Disk facts about the channel (kept for allegro_status and old callers)."""
-    in_flight, stale = _v1_out_tmp(iodir, since)
+    in_flight, stale = _v1_out_tmp(iodir, since) if iodir else (False, False)
     return {
-        "req_pending": os.path.isfile(os.path.join(iodir, REQ)),
-        "enable_marker": os.path.isfile(os.path.join(iodir, ENABLE)),
+        "req_pending": bool(iodir) and os.path.isfile(os.path.join(iodir, REQ)),
+        "enable_marker": bool(iodir) and os.path.isfile(os.path.join(iodir, ENABLE)),
         "allegro_running": bool(running_allegro_dirs()),
         "in_flight": in_flight,
         "stale_out_tmp": stale,
@@ -558,6 +622,8 @@ def _fmt_s(x: float) -> str:
 
 def state_summary(iodir: str = IO_DIR) -> str:
     """One line on poller.state for allegro_status."""
+    if not iodir:
+        return "poller.state: none, there is no IO directory"
     state = bridge_io.read_state(os.path.join(iodir, STATE), STATE_BANNER)
     if not state:
         return "poller.state: absent (ccbridge.il v1, or v2 never armed)"
@@ -582,6 +648,63 @@ def v1_stop_line(iodir: str = IO_DIR) -> str | None:
     return "v1 stop note: " + _v1_stop_text(note)
 
 
+def owner_lines(iodir: str, procs: list | None) -> list[str]:
+    """Which Allegro owns the IO directory, for allegro_status and the diagnosis.
+
+    procs is bridge_io.running_allegro(), or None when it is unknown.
+    """
+    if not iodir:
+        return []
+    owner = bridge_io.read_owner(iodir)
+    if owner is None:
+        lines = [f"owner: none, there is no {bridge_io.OWNER_LOCK}, so no Allegro owns the IO "
+                 "directory. Type ccbridgewatch in the Allegro that should run requests (an "
+                 "older ccbridge.il never creates the file)."]
+    else:
+        found = owner["holders"]
+        who = (f"owner: session {owner['token'] or 'unreadable'} (unverified), "
+               f"{bridge_io.OWNER_LOCK} held by: {bridge_io.format_holders(found)}")
+        pids = {p["pid"] for p in procs or []}
+        if not found:
+            who += (". It was left behind by an Allegro that has ended, or the holder cannot "
+                    "be seen; ccbridgewatch in Allegro takes over a file nobody holds.")
+        elif not any(pid in pids or re.search("allegro|apd", name, re.I) for pid, name in found):
+            who += (". That is not an Allegro: a program started from Allegro inherited the "
+                    "file and outlived it. No Allegro can run requests until you close that "
+                    "program, then type ccbridgewatch.")
+        lines = [who]
+    if len(procs or []) > 1:
+        lines.append("Only the owner runs requests. To switch, type ccbridgeunwatch in the "
+                     "owner, then ccbridgewatch in the other Allegro.")
+    return lines
+
+
+def _is_default(iodir: str) -> bool:
+    return bool(IO_DIR and iodir) and (os.path.normcase(os.path.abspath(iodir))
+                                       == os.path.normcase(os.path.abspath(IO_DIR)))
+
+
+def _old_poller_line(iodir: str, since: float | None) -> str | None:
+    """A line when something still polls the directory older versions used.
+
+    Any local account may be able to write that directory, so only the
+    modification time of its poller.state is looked at (lstat: no link is
+    followed, nothing is opened), and it is reported as unverified.
+    """
+    if since is None or os.environ.get(bridge_io.TEST_ENV) == "1" or not _is_default(iodir):
+        return None
+    path = os.path.join(OLD_IO_DIR, STATE)
+    try:
+        if os.lstat(path).st_mtime <= since:
+            return None
+    except OSError:
+        return None
+    return (f"{path} changed after this request was sent (unverified: only its time was "
+            "read). The ccbridge.il loaded in Allegro is probably an older version that "
+            f"still uses that directory instead of {iodir}: update ccbridge.il, then "
+            "restart Allegro.")
+
+
 def diagnose_timeout(iodir: str, seq: str, sent: bool, timeout: float,
                      since: float | None = None, trigger: str = "") -> str:
     """Explain a timeout from disk and poller.state facts only.
@@ -591,10 +714,16 @@ def diagnose_timeout(iodir: str, seq: str, sent: bool, timeout: float,
     branch sent a session hunting a healthy ccbridge.il on 2026-09-07 and again
     on 2026-09-18.)
     """
+    if not iodir:
+        return NO_IO_DIR
     lines: list[str] = []
+    old = _old_poller_line(iodir, since)
+    if old:
+        lines.append(old)
     remote = bridge_io.is_remote(iodir)
     start = None
     running = "allegro.exe could not be listed"
+    procs = None
     if remote:
         lines.append("The IO directory is remote: local allegro.exe checks do not apply to it.")
     else:
@@ -606,10 +735,10 @@ def diagnose_timeout(iodir: str, seq: str, sent: bool, timeout: float,
             if not procs:
                 lines.append("allegro.exe is not running.")
             elif len(procs) > 1:
-                lines.append(f"{len(procs)} allegro.exe processes are running; any armed "
-                             "one may claim requests.")
+                lines.append(f"{len(procs)} allegro.exe processes are running.")
             else:
                 start = procs[0].get("start_epoch")
+    lines.extend(owner_lines(iodir, procs))
 
     state = bridge_io.read_state(os.path.join(iodir, STATE), STATE_BANNER)
     client_state = bridge_io.load_client_state(iodir)
@@ -758,11 +887,41 @@ def _orphan_hint(found: list) -> str:
     return "The holder could not be identified (a kernel-mode scanner is not listed)."
 
 
+def _make_iodir(iodir: str) -> None:
+    """Create the IO directory; the default one never brings a profile folder with it.
+
+    A profile folder made here would inherit the permissions of its parent,
+    which on a drive root lets other accounts write. So the default directory
+    is made one level at a time below a profile that must already exist.
+    default_iodir() refused a missing profile at import; this covers one that
+    disappeared since.
+    """
+    if not _is_default(iodir):
+        os.makedirs(iodir, exist_ok=True)
+        return
+    for path in (os.path.dirname(IO_DIR), IO_DIR):
+        try:
+            os.mkdir(path)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise BridgeError(
+                f"NOT SENT: the IO directory {IO_DIR} could not be created ({exc}). "
+                "The USERPROFILE folder must already exist and be writable. Nothing "
+                "was written.") from None
+
+
 def evaluate(code: str, *, iodir: str = IO_DIR, timeout: float = 30.0,
              command: str = CONSOLE_TRIGGER, send: bool = True,
              sendcmd: str | None = None, check: bool = True,
-             legacy_wrap: bool = False) -> dict:
+             legacy_wrap: bool = False, design: str | None = None) -> dict:
     """Run SKILL code in the live Allegro session and return the parsed response.
+
+    design names the design the code is meant for: a file name, or a full path
+    when it contains a slash or backslash, in any case. When another design is
+    open the code is not evaluated and the error starts with "NOT RUN:". The
+    check runs once, right before the code: work the code queues with
+    axlShellPost runs later, whatever design is open by then.
 
     The default trigger runs ccBridgeExec from the Allegro console's own SKILL
     context, because that is the one context that behaved correctly in every
@@ -806,10 +965,18 @@ def evaluate(code: str, *, iodir: str = IO_DIR, timeout: float = 30.0,
         raise BridgeError(f"NOT SENT: timeout must be a finite number of seconds in "
                           f"(0, {TIMEOUT_MAX:g}], got {timeout!r}; nothing was written.")
 
+    if not iodir:
+        raise BridgeError(f"NOT SENT: {NO_IO_DIR} Nothing was written.")
+    if design is not None:
+        design = check_design(design)
+        if legacy_wrap:
+            raise BridgeError("NOT SENT: design cannot be combined with legacy_wrap. "
+                              "Nothing was written.")
+
     # Gate first, and only then touch the channel. The seq is a placeholder:
     # the checks are syntactic, so the verdict does not depend on it.
     if check:
-        problems = req_check.check_text(wrap(code, "0", legacy=legacy_wrap))
+        problems = req_check.check_text(wrap(code, "0", legacy_wrap, design))
         if problems:
             raise BridgeError(
                 "req_check rejected the request; nothing was written or sent.\n  "
@@ -820,7 +987,7 @@ def evaluate(code: str, *, iodir: str = IO_DIR, timeout: float = 30.0,
             )
 
     bridge_io.guard_path(iodir)
-    os.makedirs(iodir, exist_ok=True)
+    _make_iodir(iodir)
     wait = min(max(float(timeout), LOCK_WAIT_MIN), LOCK_WAIT_MAX)
     with contextlib.ExitStack() as stack:
         try:
@@ -833,10 +1000,12 @@ def evaluate(code: str, *, iodir: str = IO_DIR, timeout: float = 30.0,
             raise BridgeError(
                 f"NOT SENT: {LOCK} could not be opened ({exc.error}). Nothing was "
                 "written. Someone must fix or remove that file.") from None
-        return _evaluate_locked(code, iodir, timeout, command, send, sendcmd, legacy_wrap)
+        return _evaluate_locked(code, iodir, timeout, command, send, sendcmd, legacy_wrap,
+                                design)
 
 
-def _evaluate_locked(code, iodir, timeout, command, send, sendcmd, legacy_wrap) -> dict:
+def _evaluate_locked(code, iodir, timeout, command, send, sendcmd, legacy_wrap,
+                     design) -> dict:
     warnings: list[str] = []
     for name in (RESP, DONE):
         status, err = bridge_io.remove_with_retry(os.path.join(iodir, name), 0.5)
@@ -858,7 +1027,7 @@ def _evaluate_locked(code, iodir, timeout, command, send, sendcmd, legacy_wrap) 
 
     counter = read_counter(iodir) + 1
     seq = f"{counter}-{secrets.token_hex(4)}"
-    request = wrap(code, seq, legacy=legacy_wrap)
+    request = wrap(code, seq, legacy_wrap, design)
     # The digest is known before the install, so the withdraw below can
     # recognise our req.il even if an interrupt lands inside atomic_write.
     expected = bridge_io.normalize_eol(request).encode("utf-8")
@@ -917,13 +1086,32 @@ def _evaluate_locked(code, iodir, timeout, command, send, sendcmd, legacy_wrap) 
         warnings.append(f"the reply arrived after the {timeout}s timeout, while the "
                         "request was being withdrawn.")
     if parsed is not None:
-        return _finish(iodir, seq, digest, parsed, trigger, warnings)
+        res = _finish(iodir, seq, digest, parsed, trigger, warnings)
+        if design is not None:
+            _raise_on_mismatch(res, design)
+        return res
 
     raise BridgeError(
         f"{verdict.text}\n"
         f"timed out after {timeout}s waiting for Allegro (seq {seq}).\n"
         + diagnose_timeout(iodir, seq, send, timeout, started, trigger)
     )
+
+
+def _raise_on_mismatch(res: dict, design: str) -> None:
+    """NOT RUN when the reply is the error wrap() raises for another design.
+
+    It is the first thing in OUTPUT, since nothing of the caller's code ran, and
+    it holds the request's own random seq, so output of the caller's code is not
+    taken for it. The open design is quoted as SKILL printed it.
+    """
+    head = f'*Error* {DESIGN_TAG} {res["seq"]} '
+    if res["status"] != "error" or not res["output"].startswith(head):
+        return
+    opened = bridge_io._clean(res["output"][len(head):].split("\n", 1)[0].rstrip(), 300)
+    raise BridgeError("\n".join(
+        [f'NOT RUN: request seq {res["seq"]} is for design "{design}", but the open design '
+         f"is {opened}; the code was not evaluated."] + res["warnings"]))
 
 
 def _finish(iodir, seq, digest, parsed, trigger, warnings) -> dict:
@@ -961,7 +1149,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-check", action="store_true",
                     help="skip the req_check gate; a real hit wedges the bridge")
     ap.add_argument("--timeout", type=float, default=30.0)
-    ap.add_argument("--iodir", default=IO_DIR)
+    ap.add_argument("--iodir", default=IO_DIR,
+                    help="bridge IO directory; ccBridgeDir in ccbridge.il must name the "
+                         "same one (default: <USERPROFILE>/.ccbridge/<computer name>)")
+    ap.add_argument("--design", help="run only if this design is open: a file name, or a "
+                    "full path (case and slash direction do not matter)")
     ap.add_argument("--sendcmd", help="explicit path to allegro_sendcmd.exe")
     ap.add_argument("--raw", action="store_true", help="print output section too")
     args = ap.parse_args(argv)
@@ -988,6 +1180,7 @@ def main(argv: list[str] | None = None) -> int:
             send=not args.no_send,
             sendcmd=args.sendcmd,
             check=not args.no_check,
+            design=args.design,
         )
     except BridgeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

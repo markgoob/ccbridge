@@ -82,7 +82,7 @@ allegro.exe -apd -product adv_package_designer_expert -nographic -readonly -s "<
 Allegro 靠 `HOME` 環境變數找 `~/pcbenv/allegro.ilinit`。常見的設定是使用者層級的 `HOME` 指向 Cadence 的資料夾（例如 `C:\SPB_Data`），所以平常用的 ilinit 在每次 headless 啟動時照跑。若 allegro.ilinit 是共用的啟動檔，下面兩件常見的事在無人值守的批次裡都是麻煩。
 
 1. 共用的 `allegro.ilinit` 可能載入額外的程式碼，或開出影響批次執行的對話框。受測版本沒有重新定義到的函式會沿用已載入的版本，測到的是兩個版本的混合。
-2. 載入 ccbridge。機器上有 `C:\SPB_Data\ccbridge\enable` 標記時，ccbridge 載入就會自動武裝輪詢，而它的 IO 目錄寫死在 `C:/SPB_Data/ccbridge`，不隨 `HOME` 改變，所以 headless 行程會跟開著的 GUI session 搶同一個 `req.il`。沒有標記就不會自動輪詢，但額外載入的函式照樣會被載入。
+2. 載入 ccbridge。它的 IO 目錄在 `%USERPROFILE%\.ccbridge\<電腦名>`，不隨 `HOME` 改變。那裡有 `enable` 標記時，先啟動的 headless 行程會取得 `owner.lock`，但 `-nographic` 下計時器不會觸發（17.4 實測，2026-12-23），它佔著擁有權卻不處理請求，之後開的 GUI session 就不能武裝：60 秒內 headless 結束會自動接手（它不會更新 `poller.state`），超過就要在 GUI 打 `ccbridgewatch`。GUI 先開著時，headless 只會被拒絕武裝，不影響 GUI。沒有標記就不會自動輪詢，但額外載入的函式照樣會被載入。
 
 解法是讓 launcher 只對 Allegro 子行程把 `HOME` 指到 `D:\work\runs\home`。APD 讀的是同一個 `~/pcbenv/allegro.ilinit`（隔離的 `pcbenv` 裡沒有 `apd.ilinit` 時），同樣的隔離照樣有效（實測）。這個目錄只放兩個檔：
 
