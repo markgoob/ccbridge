@@ -4,9 +4,9 @@
 
 讓 Claude Code 在你正開著的 Allegro 裡執行 SKILL，再把結果拿回來。
 
-適合用 Allegro PCB Editor 或 APD 做設計、也在用 Claude Code 的工程師。需要 Windows、Allegro 和 Python 3.9 以上，主要在 SPB 17.4 上驗證過。
+適合用 Allegro PCB Editor 或 APD 做設計、也在用 Claude Code 的工程師。需要 Windows、Allegro 和 Python 3.9 以上，其他需求見[系統需求](#系統需求)。主要在 SPB 17.4 上驗證過。
 
-[安裝](#安裝) · [操作範例](docs/examples.md) · [安全與資料](docs/security.md) · [疑難排解](docs/troubleshooting.md)
+[系統需求](#系統需求) · [安裝](#安裝) · [操作範例](docs/examples.md) · [安全與資料](docs/security.md) · [疑難排解](docs/troubleshooting.md)
 
 ## 可以做什麼
 
@@ -31,6 +31,34 @@
 3. **同時開兩個 Allegro 時，只有一個會執行請求，它開著的不一定是你想改的那塊板。** 寫入時請 Claude 用 `allegro_eval` 並指定 `design`，開著的設計不符就不會執行；有同名的板子時要給完整路徑。這時不要用 `allegro_command`，它不做這個檢查。見[同時開兩個 Allegro](docs/deploy.md#同時開兩個-allegro)。
 4. **寫入的請求逾時後，不要急著重送。** 看到 `CLAIMED, NO REPLY` 或 `UNKNOWN`，表示可能已經執行了，先讀回板子確認。見[逾時的時候看第一行](docs/troubleshooting.md#逾時的時候看第一行)。
 5. **設計資料會送進 AI 模型。** 工具的回覆包含你查到的設計內容，查手冊的工具還會送出 Cadence 的說明文字。有保密要求時，先看[哪些內容會送進模型](docs/security.md#哪些內容會送進模型)。
+
+## 系統需求
+
+### 必備軟體
+
+| 項目 | 需求 |
+|---|---|
+| 作業系統 | Windows。測試環境是 Windows 11，其他版本沒有測過 |
+| Allegro | Allegro PCB Editor 或 APD，要有可用的授權。主要在 SPB 17.4 上驗證過，其他版本見[驗證到哪裡](#驗證到哪裡) |
+| Python | Windows 版 Python 3.9 以上，實測用的是 3.13。在命令列打 `python` 要能執行；不行的話，安裝第 2 步的 `command` 改填 `python.exe` 的完整路徑。只用標準函式庫，不必另外裝套件 |
+| Claude Code | 直接裝在 Windows 上，不要裝在 WSL 裡。帳號、網路與硬體需求見[官方說明](https://code.claude.com/docs/en/setup) |
+| Git | 用來下載與更新這個 repo |
+
+### 環境
+
+- **Allegro 與 Claude Code 在同一台電腦上，用同一個 Windows 帳號執行。** 兩邊靠 IO 目錄裡的檔案溝通，路徑由使用者資料夾與電腦名決定，兩邊不一樣就接不上。
+- **使用者資料夾在 `C:` 這類有代號的磁碟機上。** `\\伺服器\...` 這種網路路徑不能用。
+- **其他帳號寫不進你的使用者資料夾**，SYSTEM 與系統管理員除外。檢查方法在[安裝](#安裝)第 1 步。
+- **Cadence 裝在 `C:\Cadence` 底下。** 裝在別處的話，要設環境變數 `CDSROOT`，值是裡面直接有 `tools` 與 `share` 的那一層資料夾，不是它的上一層。沒設的話，`allegro_doc` 查不到手冊，讀寫板子不受影響。
+
+### 選用功能另外需要
+
+| 功能 | 需求 |
+|---|---|
+| [Qt 表單](docs/qtform.md) | Python 3.10 以上與 PySide6 |
+| [不開 GUI 的批次執行](docs/headless.md) | 文件附的腳本用 Windows 內建的 PowerShell 5.1 |
+| [啟動對話框自動處理](docs/dialog-watch.md) | Windows 內建的 PowerShell 5.1，以及英文或你的 Windows 語言的 OCR |
+| `tests/` 的離線測試 | Python 3.12 以上 |
 
 ## 安裝
 

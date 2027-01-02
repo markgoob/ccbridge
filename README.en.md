@@ -4,9 +4,9 @@
 
 Let Claude Code run SKILL in the Allegro session you have open and get the results back.
 
-For engineers who design with Allegro PCB Editor or APD and also use Claude Code. Requires Windows, Allegro and Python 3.9 or later. Verified mainly on SPB 17.4.
+For engineers who design with Allegro PCB Editor or APD and also use Claude Code. Requires Windows, Allegro and Python 3.9 or later. For the other requirements, see [System requirements](#system-requirements). Verified mainly on SPB 17.4.
 
-[Installation](#installation) · [Examples](docs/examples.md) · [Security and data](docs/security.md) · [Troubleshooting](docs/troubleshooting.md)
+[System requirements](#system-requirements) · [Installation](#installation) · [Examples](docs/examples.md) · [Security and data](docs/security.md) · [Troubleshooting](docs/troubleshooting.md)
 
 ## What it can do
 
@@ -31,6 +31,34 @@ For screenshots and full results, see [Examples](docs/examples.md). ccbridge als
 3. **When two Allegro sessions are open, only one of them executes requests, and its open board is not necessarily the one you want to change.** For writes, ask Claude to use `allegro_eval` and specify `design`. If the open design does not match, nothing is executed. If there are boards with the same name, give the full path. Do not use `allegro_command` in this situation, because it does not do this check. See [Two Allegro sessions open at once](docs/deploy.md#同時開兩個-allegro).
 4. **After a write request times out, do not rush to resend it.** `CLAIMED, NO REPLY` or `UNKNOWN` means it may already have been executed. Read the board back first to confirm. See [On a timeout, read the first line](docs/troubleshooting.md#逾時的時候看第一行).
 5. **Design data is sent to the AI model.** Tool replies include the design content you query, and the manual lookup tools also send Cadence's help text. If you have confidentiality requirements, read [What is sent to the model](docs/security.md#哪些內容會送進模型) first.
+
+## System requirements
+
+### Required software
+
+| Item | Requirement |
+|---|---|
+| Operating system | Windows. Tested on Windows 11. Other versions have not been tested |
+| Allegro | Allegro PCB Editor or APD with a working license. Verified mainly on SPB 17.4. For other versions, see [What has been verified](#what-has-been-verified) |
+| Python | Python 3.9 or later for Windows. Tested with 3.13. The `python` command must work from the command line. If it does not, set `command` in installation step 2 to the full path of `python.exe`. Only the standard library is used, so there are no packages to install |
+| Claude Code | Installed directly on Windows, not inside WSL. For account, network and hardware requirements, see the [official page](https://code.claude.com/docs/en/setup) |
+| Git | Used to download and update this repo |
+
+### Environment
+
+- **Allegro and Claude Code run on the same PC under the same Windows account.** They communicate through files in the IO directory. Its path comes from the user folder and the computer name, so if either differs, they cannot connect.
+- **Your user folder is on a drive with a letter, such as `C:`.** A network path such as `\\server\...` does not work.
+- **No other account can write to your user folder**, except SYSTEM and administrators. Step 1 of [Installation](#installation) shows how to check.
+- **Cadence is installed under `C:\Cadence`.** If it is somewhere else, set the environment variable `CDSROOT` to the folder that directly contains `tools` and `share`, not its parent folder. Without it, `allegro_doc` cannot find the manuals. Reading and writing boards is not affected.
+
+### Extra requirements for optional features
+
+| Feature | Requirement |
+|---|---|
+| [Qt forms](docs/qtform.md) | Python 3.10 or later and PySide6 |
+| [Batch runs without the GUI](docs/headless.md) | The scripts on that page use PowerShell 5.1, which is built into Windows |
+| [Automatic handling of startup dialogs](docs/dialog-watch.md) | PowerShell 5.1, which is built into Windows, and Windows OCR for English or for your Windows language |
+| Offline tests in `tests/` | Python 3.12 or later |
 
 ## Installation
 

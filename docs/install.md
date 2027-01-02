@@ -1,6 +1,6 @@
 # 安裝
 
-需要 Windows、Python 3.9 以上（bridge 本身只用標準函式庫；`tests/` 的離線測試要 Python 3.12 以上）和 Allegro PCB Editor／APD。驗證過的版本見[驗證範圍](verification.md)。
+需要 Windows、Python 3.9 以上（bridge 本身只用標準函式庫；`tests/` 的離線測試要 Python 3.12 以上）和 Allegro PCB Editor／APD。完整清單見 README 的[系統需求](../README.md#系統需求)，驗證過的版本見[驗證範圍](verification.md)。
 
 下圖是裝好之後，各個檔案放在哪裡。圖上的編號對應下面的第 1 到第 4 步。
 
